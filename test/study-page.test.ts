@@ -194,6 +194,18 @@ test("a session records the model that answered: a gateway or proxy that substit
   const sub = answeringModel("claude-opus-5-5", ["qwen/qwen3-vl-8b"]);
   assert.equal(sub.model, "qwen/qwen3-vl-8b");
   assert.match(sub.note!, /Claude Code asked for claude-opus-5-5, but the API answered as qwen\/qwen3-vl-8b/);
+  // A name inside the other is not the same model: Opus 5 answering for Opus 5.5 is a substitution.
+  assert.match(answeringModel("claude-opus-5-5", ["claude-opus-5"]).note ?? "", /answered as claude-opus-5\./);
+  assert.ok(answeringModel("claude-sonnet-5", ["claude-sonnet-5-5"]).note);
+  // Other forms of the same name are the same model.
+  for (const [asked, said] of [
+    ["claude-opus-5-5[1m]", "claude-opus-5-5"],
+    ["claude-opus-5-5", "claude-opus-5-5@20261101"],
+    ["claude-opus-5-5", "anthropic/claude-opus-5-5"],
+    ["claude-opus-5-5", "global.anthropic.claude-opus-5-5-20261101-v1:0"],
+    ["qwen/qwen3-vl-8b", "qwen3-vl-8b"],
+  ])
+    assert.equal(answeringModel(asked, [said]).note, null, `${asked} answered as ${said}`);
 
   // The meter takes the model from message_start and from assistant messages that used tokens.
   const meter = new UsageMeter();

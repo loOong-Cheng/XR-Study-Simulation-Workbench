@@ -125,8 +125,10 @@ export const COST_UNKNOWN = "unknown (stopped before the end)";
  * ANTHROPIC_BASE_URL): Claude Code prices it at a fallback rate that was never charged.
  */
 export const COST_UNPRICED = "unknown (Claude Code has no price for this model)";
+/** How the attempts list names that cost when the reason is another model answering than Claude Code priced (the manifest's modelNote). */
+export const COST_SUBSTITUTED = "unknown (another model answered than Claude Code priced)";
 /** What an attempt's execution manifest says about its cost (execution-manifest.json). */
-export type CostManifest = { costUsd?: number | null; cost?: string; usage?: Record<string, unknown> } | null;
+export type CostManifest = { costUsd?: number | null; cost?: string; usage?: Record<string, unknown>; modelNote?: string } | null;
 /** Attempts whose cost is unknown and their tokens; `unpriced` of them ran on a model Claude Code has no price for. */
 export interface UnknownCost {
   attempts: number;
@@ -524,7 +526,7 @@ export async function sessionAttempts(id: string, campaign: Campaign, jobId: str
       tokensOut,
       costUsd,
       // The manifest's own label (stopped, or a model without a price), else unknown for a real attempt with tokens.
-      cost: costUsd !== null || now ? null : manifest?.cost === COST_UNPRICED ? COST_UNPRICED : real && (tokensIn !== null || tokensOut !== null) ? COST_UNKNOWN : null,
+      cost: costUsd !== null || now ? null : manifest?.cost === COST_UNPRICED ? (manifest.modelNote ? COST_SUBSTITUTED : COST_UNPRICED) : real && (tokensIn !== null || tokensOut !== null) ? COST_UNKNOWN : null,
       simulated: e?.synthetic ?? null,
       durationMs: !now && Number.isFinite(ranMs) && ranMs >= 0 ? Math.round(ranMs) : null,
       counts: n === selected,

@@ -357,14 +357,15 @@ export class UsageMeter {
  * names the model that answered in each message. They are the same model unless something between
  * them (a gateway, a local proxy) substitutes another: then the session is recorded as the model
  * that answered, with a note, and Claude Code's price, which is for the model it asked for, is not
- * counted. A name that contains the other counts as the same model (dated or provider-prefixed
- * IDs, such as claude-opus-5-5-20261101 or us.anthropic.claude-opus-5-5-v1:0); Claude Code's own
- * messages ("<synthetic>") never count.
+ * counted. Names of one model in another form count as the same (modelKey: dated, provider-prefixed
+ * or versioned IDs such as claude-opus-5-5-20261101, us.anthropic.claude-opus-5-5-v1:0 or
+ * claude-opus-5-5@20261101); a name that only contains the other does not (claude-opus-5 is not
+ * claude-opus-5-5). Claude Code's own messages ("<synthetic>") never count.
  */
 export function answeringModel(initModel: string, answered: string[]): { model: string; note: string | null } {
   const real = answered.filter((m) => m && !m.startsWith("<"));
   if (!initModel) return { model: real[0] ?? "", note: null };
-  const same = (a: string, b: string) => a === b || a.includes(b) || b.includes(a);
+  const same = (a: string, b: string) => modelKey(a) === modelKey(b);
   const other = real.filter((m) => !same(m, initModel));
   if (!other.length) return { model: initModel, note: null };
   return {
@@ -372,8 +373,26 @@ export function answeringModel(initModel: string, answered: string[]): { model: 
     note: `Claude Code asked for ${initModel}, but the API answered as ${other.join(", ")}. The session is recorded as ${other[0]}, and Claude Code's cost (its price for ${initModel}) is not counted.`,
   };
 }
+/**
+ * One model's name without the forms providers and Claude Code add around it: Claude Code's
+ * context suffix ("[1m]"), a provider path ("anthropic/", "qwen/"), Bedrock's region prefix and
+ * version ("us.anthropic.…-v1:0"), Vertex's "@date", and a dated snapshot ("-20261101").
+ */
+export function modelKey(model: string): string {
+  return model
+    .trim()
+    .toLowerCase()
+    .replace(/\[[^\]]*\]$/, "")
+    .replace(/^.*\//, "")
+    .replace(/^([a-z]{2,}\.)?anthropic\./, "")
+    .replace(/@.*$/, "")
+    .replace(/-v\d+(:\d+)?$/, "")
+    .replace(/-\d{8}$/, "");
+}
 /** What the row says about the cost of a session on a model Claude Code has no price for. */
 export const UNPRICED_NOTE = "cost unknown: Claude Code has no price for this model (e.g. a local model)";
+/** What the row says when another model answered than the one Claude Code asked for and priced (answeringModel). */
+export const SUBSTITUTED_NOTE = "cost unknown: another model answered than the one Claude Code asked for and priced";
 /**
  * The models a session ran on that Claude Code has no price for, such as a local model behind
  * ANTHROPIC_BASE_URL: Claude Code prices them at a fallback rate that was never charged. From its
@@ -666,7 +685,7 @@ export class Executor implements Schedulable {
       const path = runRecordPath(this.dir, r.executionManifest.path);
       const m = path ? await json<NonNullable<CostManifest>>(path) : null;
       s.spent = addSpending(s.spent, typeof m?.costUsd === "number" ? m.costUsd : null, unknownCostOf(m));
-      if (r.attempt === s.attempts) s.costNote = m?.cost === COST_UNPRICED ? UNPRICED_NOTE : null;
+      if (r.attempt === s.attempts) s.costNote = m?.cost === COST_UNPRICED ? (m.modelNote ? SUBSTITUTED_NOTE : UNPRICED_NOTE) : null;
     }
     // Cost of the attempt that counts, from its execution manifest.
     for (const r of receipts)
@@ -2020,7 +2039,7 @@ export class Executor implements Schedulable {
     // Every attempt's spending counts, also a stopped one whose cost is unknown (its tokens are known).
     this.update(jobId, {
       spent: addSpending(this.jobs.get(jobId)!.spent, costUsd, costUsd === null && meter.modelRan ? { tokens: total, unpriced: unpriced.length > 0 } : null),
-      costNote: unpriced.length ? UNPRICED_NOTE : null,
+      costNote: unpriced.length ? (answer.note ? SUBSTITUTED_NOTE : UNPRICED_NOTE) : null,
     });
     // A stopped run stays "stopped" (a rerun may already hold the session); only its counts are kept.
     if (handle.stopped && !ok) {
