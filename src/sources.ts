@@ -5,8 +5,8 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import type { Study } from "./core/types.js";
-import { measurementValue, requireThat } from "./core/validation.js";
+import type { HumanData, Study } from "./core/types.js";
+import { humanFitProblems, measurementValue, requireThat } from "./core/validation.js";
 // The study and its sources only: knowledge stays readable while saved configurations disagree with the study.
 import { readHuman, readSourceText, readStudyFolder as readWorkspace, sourceLocation, studyWriteTarget, type WorkspaceManifest } from "./workspace.js";
 import { backgroundText, columnGaps, idColumn, measureNamedFieldProblem, outcomeNamed, parseCsv, participantProblems, participantProblemsText, PARTICIPANT_KINDS, plural, strangerNote, strangers, tableEncodingNotes, toCsv } from "./participant-knowledge.js";
@@ -14,7 +14,7 @@ import { agentFileList, ReadRefused } from "./runtimes/guard.js";
 import { decodeText, encodingNote, windowsUnusableName } from "./files.js";
 import { draftKnowledge } from "./assistant.js";
 import { extractProposal } from "./core/proposal.js";
-import { predictionSentences, standInWarnings } from "./core/fairness.js";
+import { agentVisibleTexts, predictionSentences, researchQuestionWarning, standInWarnings, studyTextWarnings } from "./core/fairness.js";
 import type { AgentProtocol } from "./core/types.js";
 import { checkNewConfigurations, validateAgents, validateStudy } from "./core/validation.js";
 
@@ -67,24 +67,54 @@ const decimals = (text: string) => new Set(text.match(/-?\d+\.\d{2,}/g) ?? []);
  * without the results; they never come from the human data.
  */
 export async function leakCheck(id: string, study: Study, text: string) {
-  const ids = study.participants.map((p) => p.id).filter((p) => new RegExp(`\\b${p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text));
-  const human = await readHuman(id);
-  let matches = 0;
-  if (human) {
-    const groups = new Map<string, number[]>();
-    for (const m of human.measurements) {
-      try {
-        const v = measurementValue(study, m);
-        const k = `${m.outcomeId}|${m.conditionId}`;
-        groups.set(k, [...(groups.get(k) ?? []), v]);
-      } catch {
-        // malformed reference rows are reported elsewhere
-      }
+  return leakCheckWith(await readHuman(id), study, text);
+}
+/** The human design means, rounded to two decimals (for the outcome-blind check; never shown). */
+function humanMeans(study: Study, human: HumanData | null): Set<string> {
+  if (!human || !Array.isArray(human.measurements)) return new Set();
+  // Every value counts, also those outside a range being edited (a range typed too narrow would hide them).
+  const open = { ...study, outcomes: study.outcomes.map(({ range: _range, ...o }) => o) };
+  const groups = new Map<string, number[]>();
+  for (const m of human.measurements) {
+    try {
+      const v = measurementValue(open, m);
+      const k = `${m.outcomeId}|${m.conditionId}`;
+      groups.set(k, [...(groups.get(k) ?? []), v]);
+    } catch {
+      // malformed reference rows are reported elsewhere
     }
-    const means = new Set([...groups.values()].map((v) => (v.reduce((s, x) => s + x, 0) / v.length).toFixed(2)));
-    for (const n of decimals(text)) if (means.has(Number(n).toFixed(2))) matches++;
   }
-  return { participantIds: ids.length, humanMeanMatches: matches, checkedAgainstHuman: !!human, predictions: predictionSentences(study, text) };
+  return new Set([...groups.values()].map((v) => (v.reduce((s, x) => s + x, 0) / v.length).toFixed(2)));
+}
+const namedIds = (study: Study, text: string) => study.participants.map((p) => p.id).filter((p) => new RegExp(`\\b${p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text));
+/** leakCheck with the human data already read (null when the study has none). */
+export function leakCheckWith(human: HumanData | null, study: Study, text: string, means = humanMeans(study, human)) {
+  let matches = 0;
+  if (human) for (const n of decimals(text)) if (means.has(Number(n).toFixed(2))) matches++;
+  return { participantIds: namedIds(study, text).length, humanMeanMatches: matches, checkedAgainstHuman: !!human, predictions: predictionSentences(study, text) };
+}
+/**
+ * The checks of the study itself that the Study page shows while it is edited, saved or not:
+ * - `text`: the outcome-blind check of what every agent reads of the study (the title agents see,
+ *   the research question, labels, units and descriptions): participant IDs and numbers equal to a
+ *   human design mean, in counts; judging design labels and stated results (fairness.ts); and the
+ *   research question's words about agents.
+ * - `human`: whether human.json fits the study (validation.ts → humanFitProblems): measures,
+ *   designs and counts only, never a value, so the results stay hidden.
+ */
+export async function studyChecks(id: string, study: Study): Promise<{ text: string[]; human: string[] }> {
+  const human = await readHuman(id).catch(() => null);
+  const means = humanMeans(study, human);
+  const text: string[] = [];
+  const rq = researchQuestionWarning(study);
+  if (rq) text.push(rq);
+  for (const { where, text: t } of agentVisibleTexts(study)) {
+    const c = leakCheckWith(human, study, t, means);
+    const parts = [c.participantIds ? `names ${c.participantIds} participant ID${c.participantIds === 1 ? "" : "s"}` : "", c.humanMeanMatches ? `has ${c.humanMeanMatches} number${c.humanMeanMatches === 1 ? "" : "s"} equal to a human design mean (to two decimals)` : ""].filter(Boolean);
+    if (parts.length) text.push(`Outcome-blind check: ${where} ${parts.join(" and ")}. Every agent reads it word for word; remove ${parts.length > 1 ? "them" : "it"}.${c.humanMeanMatches ? " Which numbers match is not shown, so you do not see the results either." : ""}`);
+  }
+  text.push(...studyTextWarnings(study));
+  return { text, human: human ? humanFitProblems(study, human) : [] };
 }
 
 /** Evidence sources of a study with preview, origin, hash, who gets them, and the outcome-blind check. */

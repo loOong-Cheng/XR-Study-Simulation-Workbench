@@ -28,6 +28,37 @@ export async function writeLabel(id: string, campaignId: string, label: string) 
   return labels;
 }
 
+/**
+ * Whether the study and configurations were approved when a campaign was frozen: approved (exactly
+ * what was frozen), changed since approval, or never approved. Freezing does not need approval,
+ * so the campaign says which it was. Kept beside the campaigns (campaign-approvals.json), like the
+ * labels, so frozen files are never edited; campaigns frozen before this record existed, and the
+ * example suites' starter campaigns, have none.
+ */
+export interface FreezeApproval {
+  state: "approved" | "changed-since-approval" | "not-approved";
+  /** When the approval that was current or outdated at freezing was given. */
+  approvedAt: string | null;
+  note: string | null;
+  recordedAt: string;
+}
+const approvalsPath = (id: string) => join(workspaceDir(id), "campaign-approvals.json");
+export async function readFreezeApprovals(id: string): Promise<Record<string, FreezeApproval>> {
+  return existsSync(approvalsPath(id)) ? readJsonFile<Record<string, FreezeApproval>>(approvalsPath(id)) : {};
+}
+/** Record the approval state (approvalState in review.ts) of a campaign frozen just now. */
+export async function recordFreezeApproval(id: string, campaignId: string, state: { approved: boolean; current: boolean; approval: { approvedAt: string; note: string } | null }) {
+  const all = await readFreezeApprovals(id).catch(() => ({}) as Record<string, FreezeApproval>);
+  all[campaignId] = {
+    state: state.current ? "approved" : state.approved ? "changed-since-approval" : "not-approved",
+    approvedAt: state.approval?.approvedAt ?? null,
+    note: state.approval?.note || null,
+    recordedAt: new Date().toISOString(),
+  };
+  await writeFile(approvalsPath(id), JSON.stringify(all, null, 2) + "\n");
+  return all[campaignId];
+}
+
 /** Same configurations, models and sessions: freezing again would repeat this campaign. */
 export function sameDesignKey(c: Campaign): string {
   return hash({
@@ -77,6 +108,8 @@ export interface CampaignSummary {
    */
   unknownCost: UnknownCost;
   models: Record<string, CampaignModel>;
+  /** Whether the study was approved when this campaign was frozen; null when not recorded (older campaigns, starters). */
+  approval: FreezeApproval | null;
   /**
    * The campaign's configurations, including model copies added by continuations (which are not
    * in agents.json): label, whether they forecast each participant, and runs (the highest
@@ -323,6 +356,7 @@ async function computeSummaries(id: string, live?: (campaignId: string) => Map<s
   summaryReads.computations++;
   const campaigns = await campaignsKept(id);
   const labels = await readLabels(id);
+  const approvals = await readFreezeApprovals(id).catch(() => ({}) as Record<string, FreezeApproval>);
   const byDigest = new Map(campaigns.map((c) => [c.digest, c.id]));
   const out: CampaignSummary[] = [];
   for (const c of campaigns) {
@@ -372,6 +406,7 @@ async function computeSummaries(id: string, live?: (campaignId: string) => Map<s
       costUsd: cost,
       unknownCost: { ...tally.unknownCost },
       models: Object.fromEntries(c.suite.conditions.map((x) => [x.id, conditionModel(c, x.id)])),
+      approval: approvals[c.id] ?? null,
       configs: c.suite.conditions
         .filter((x) => x.kind === "llm")
         .map((x) => {
@@ -528,9 +563,16 @@ const openFile = (where: string, e: unknown) => {
 const deleting = new Set<string>();
 async function dropLabel(id: string, campaignId: string) {
   const labels = await readLabels(id);
-  if (!labels[campaignId]) return;
-  delete labels[campaignId];
-  await writeFile(labelsPath(id), JSON.stringify(labels, null, 2) + "\n");
+  if (labels[campaignId]) {
+    delete labels[campaignId];
+    await writeFile(labelsPath(id), JSON.stringify(labels, null, 2) + "\n");
+  }
+  // The approval record goes with the label (the campaign file in deleted/ is what remains).
+  const approvals = await readFreezeApprovals(id).catch(() => null);
+  if (approvals?.[campaignId]) {
+    delete approvals[campaignId];
+    await writeFile(approvalsPath(id), JSON.stringify(approvals, null, 2) + "\n");
+  }
 }
 const ALREADY_DELETED = "This campaign was already deleted.";
 export async function deleteCampaign(id: string, campaignId: string) {

@@ -207,10 +207,13 @@ test("haptic buttons (between): the invented background effects show in the inve
 
 test("haptic buttons (between): every file is UTF-8 with LF line ends, and the scripts write them that way", async () => {
   const files: string[] = [];
+  // The suite's own files, not what the workbench writes into it (git-ignored campaigns, runs with
+  // screenshots, deleted campaigns), also in 6-w inside it.
   const walk = async (dir: string): Promise<void> => {
     for (const e of await readdir(dir, { withFileTypes: true }))
-      if (e.isDirectory()) await walk(join(dir, e.name));
-      else files.push(join(dir, e.name));
+      if (e.isDirectory()) {
+        if (!["campaigns", "runs", "deleted"].includes(e.name)) await walk(join(dir, e.name));
+      } else files.push(join(dir, e.name));
   };
   await walk(folder);
   assert.ok(files.length >= 14, `found only ${files.length} files`);

@@ -315,6 +315,9 @@ export class UsageMeter {
     // A message without any tokens was not answered by a model.
     if (!["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"].some((k) => n(k) > 0)) return false;
     this.modelRan = true;
+    // The model the API says answered (message_start and assistant messages name it).
+    const model = m.type === "assistant" ? m.message?.model : m.event?.type === "message_start" ? m.event.message?.model : undefined;
+    if (typeof model === "string" && model) this.modelOf.set(id, model);
     const old = this.messages.get(id) ?? { uncached: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
     this.messages.set(id, {
       uncached: Math.max(old.uncached, n("input_tokens")),
@@ -323,6 +326,11 @@ export class UsageMeter {
       output: Math.max(old.output, n("output_tokens")),
     });
     return true;
+  }
+  private modelOf = new Map<string, string>();
+  /** The models the API named in the messages that used tokens, each once, in the order first seen. */
+  get answeredModels(): string[] {
+    return [...new Set(this.modelOf.values())];
   }
   /** Whether a stream line begins a new turn: a tool result, or a message not seen yet. */
   startsTurn(m: Record<string, any>): boolean {
@@ -337,6 +345,26 @@ export class UsageMeter {
     const input = t.uncached + t.cacheWrite + t.cacheRead;
     return { ...t, input, total: input + t.output, lastTurnInput: last ? last.uncached + last.cacheWrite + last.cacheRead : 0 };
   }
+}
+/**
+ * The model that answered a session. Claude Code's init line names the model it asks for; the API
+ * names the model that answered in each message. They are the same model unless something between
+ * them (a gateway, a local proxy) substitutes another: then the session is recorded as the model
+ * that answered, with a note, and Claude Code's price, which is for the model it asked for, is not
+ * counted. A name that contains the other counts as the same model (dated or provider-prefixed
+ * IDs, such as claude-opus-5-5-20261101 or us.anthropic.claude-opus-5-5-v1:0); Claude Code's own
+ * messages ("<synthetic>") never count.
+ */
+export function answeringModel(initModel: string, answered: string[]): { model: string; note: string | null } {
+  const real = answered.filter((m) => m && !m.startsWith("<"));
+  if (!initModel) return { model: real[0] ?? "", note: null };
+  const same = (a: string, b: string) => a === b || a.includes(b) || b.includes(a);
+  const other = real.filter((m) => !same(m, initModel));
+  if (!other.length) return { model: initModel, note: null };
+  return {
+    model: other[0],
+    note: `Claude Code asked for ${initModel}, but the API answered as ${other.join(", ")}. The session is recorded as ${other[0]}, and Claude Code's cost (its price for ${initModel}) is not counted.`,
+  };
 }
 /** What the row says about the cost of a session on a model Claude Code has no price for. */
 export const UNPRICED_NOTE = "cost unknown: Claude Code has no price for this model (e.g. a local model)";
@@ -369,7 +397,7 @@ export function unpricedModels(result: Record<string, any> | null, stderr: strin
  * turn ended with a result. A session on a model Claude Code has no price for has an unknown cost;
  * the fallback figure it reported is kept apart (fallbackCostUsd), never counted.
  */
-export function sessionReport(results: Record<string, any>[], stderr: string, modelRan: boolean) {
+export function sessionReport(results: Record<string, any>[], stderr: string, modelRan: boolean, answeredAs: string | null = null) {
   const last = results.at(-1) ?? null;
   const usages = results.map((r) => r?.usage).filter((u): u is Record<string, any> => !!u && typeof u === "object");
   let usage: Record<string, any> | null = usages.length === 1 ? usages[0] : null;
@@ -384,7 +412,8 @@ export function sessionReport(results: Record<string, any>[], stderr: string, mo
       ...(thinking.every((t) => Number.isSafeInteger(t)) ? { output_tokens_details: { thinking_tokens: thinking.reduce((n, t) => n + t, 0) } } : {}),
     };
   }
-  const unpriced = unpricedModels(last, stderr, modelRan);
+  // A model that answered in place of the one asked for (answeringModel): Claude Code priced the wrong model.
+  const unpriced = [...new Set([...unpricedModels(last, stderr, modelRan), ...(answeredAs ? [answeredAs] : [])])];
   const reported = typeof last?.total_cost_usd === "number" ? (last.total_cost_usd as number) : null;
   return { usage, costUsd: unpriced.length ? null : reported, fallbackCostUsd: unpriced.length ? reported : null, unpriced, turns: typeof last?.num_turns === "number" ? (last.num_turns as number) : null };
 }
@@ -1062,8 +1091,10 @@ export class Executor implements Schedulable {
       } else if (m.type === "result") results.push(m);
     }
     const live = meter.totals();
+    const answer = answeringModel(actualModel, meter.answeredModels);
+    actualModel = answer.model;
     // Claude Code's totals when every turn that began ended with a result, else the live count.
-    const report = sessionReport(results, "", meter.modelRan);
+    const report = sessionReport(results, "", meter.modelRan, answer.note ? answer.model : null);
     const finalUsage = results.length >= Math.max(1, turns) ? report.usage : null;
     const usage: Record<string, any> = finalUsage ?? (meter.modelRan ? { input_tokens: live.uncached, cache_read_input_tokens: live.cacheRead, cache_creation_input_tokens: live.cacheWrite, output_tokens: live.output } : {});
     const costUsd = finalUsage ? report.costUsd : null;
@@ -1152,6 +1183,7 @@ export class Executor implements Schedulable {
         requestedModel: model,
         effort: effortArgs(model.reasoning)[1] ?? "default",
         actualModel: actualModel || null,
+        ...(answer.note ? { modelNote: answer.note } : {}),
         cliVersion,
         runtime,
         runtimeCommand: runtime === "webxr" || runtime === "none" ? "built in" : (servers[runtime] ?? null),
@@ -1809,7 +1841,11 @@ export class Executor implements Schedulable {
     // Claude Code's own totals over all turns; a session that ended early (stopped, killed, timed
     // out, also during the reminder's turn) has only the live count.
     const live = meter.totals();
-    const report = sessionReport(results, modelWarnings, meter.modelRan);
+    // The model that answered, if a gateway or proxy substituted another for the one Claude Code asked for.
+    const answer = answeringModel(actualModel, meter.answeredModels);
+    actualModel = answer.model;
+    if (answer.note && mine()) this.emit({ type: "log", jobId, text: `Warning: ${answer.note}` });
+    const report = sessionReport(results, modelWarnings, meter.modelRan, answer.note ? answer.model : null);
     const finalUsage = results.length === 1 + reminders ? report.usage : null;
     const usage: Record<string, any> = finalUsage ?? (meter.modelRan ? { input_tokens: live.uncached, cache_read_input_tokens: live.cacheRead, cache_creation_input_tokens: live.cacheWrite, output_tokens: live.output } : {});
     // Known only when every turn ended with a result (a session stopped in the reminder's turn has
@@ -1915,6 +1951,7 @@ export class Executor implements Schedulable {
         requestedModel: model,
         effort: effortArgs(model.reasoning)[1] ?? "default",
         actualModel: meter.modelRan || ok ? actualModel : null,
+        ...(answer.note ? { modelNote: answer.note } : {}),
         cliVersion,
         runtime,
         runtimeCommand: runtime === "webxr" || runtime === "none" ? "built in" : bridge,

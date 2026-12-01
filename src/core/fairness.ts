@@ -69,6 +69,65 @@ export function researchQuestionWarning(study: Pick<Study, "researchQuestion">):
     : null;
 }
 
+// ---------- what every agent reads of the study ----------
+/** Words that judge a design (a result or a preference), not describe it. */
+const JUDGING = /\b(best|worst|better|worse|preferred|favou?rite|winner|winning|superior|inferior|optimal|ideal|recommended|fastest|slowest|easiest|hardest)\b/gi;
+/** The judging words of a text (lower case, each once). */
+export function judgingWords(text: string): string[] {
+  return [...new Set((String(text ?? "").match(JUDGING) ?? []).map((w) => w.toLowerCase()))];
+}
+/**
+ * The study's own texts that every agent reads word for word (the prompt's task: the title agents
+ * see, the research question, designs, phases, tasks and measures), named as the Study page names
+ * them. Results, participant IDs or judgements here reach every configuration alike.
+ */
+export function agentVisibleTexts(study: Pick<Study, "agentTitle" | "researchQuestion" | "conditions" | "phases" | "cases" | "outcomes">): { where: string; text: string }[] {
+  return [
+    { where: "The title agents see", text: study.agentTitle ?? "" },
+    { where: "The research question", text: study.researchQuestion ?? "" },
+    ...study.conditions.map((c) => ({ where: `The label of design ${c.id}`, text: c.label })),
+    ...study.phases.map((p) => ({ where: `The label of phase ${p.id}`, text: p.label })),
+    ...study.cases.map((c) => ({ where: `The label of task ${c.id}`, text: c.label })),
+    ...study.outcomes.flatMap((o) => [
+      { where: `The label of measure ${o.id}`, text: o.label },
+      { where: `The unit of measure ${o.id}`, text: o.unit },
+      { where: `The description of measure ${o.id}`, text: o.description ?? "" },
+    ]),
+  ].filter((x) => x.text.trim());
+}
+/**
+ * Warnings about the study's own texts that need no human data: a design label or the title
+ * agents see that judges a design ("the best one"), and sentences of the research question or
+ * that title that state a prediction rather than ask (a heuristic, as for knowledge texts). Words
+ * such as "best" in a measure's label or unit ("rank; 1 = best") describe the scale and are fine.
+ */
+export function studyTextWarnings(study: Pick<Study, "agentTitle" | "researchQuestion" | "conditions" | "outcomes">): string[] {
+  const out: string[] = [];
+  const judged = [
+    ...(study.agentTitle ? [{ where: "the title agents see", text: study.agentTitle }] : []),
+    ...study.conditions.map((c) => ({ where: `the label of design ${c.id} ("${c.label}")`, text: c.label })),
+  ].flatMap((x) => {
+    const words = judgingWords(x.text);
+    return words.length ? [`${x.where} says ${words.map((w) => `"${w}"`).join(", ")}`] : [];
+  });
+  const list = judged.join("; ");
+  if (judged.length) out.push(`${list[0].toUpperCase()}${list.slice(1)}. Every agent reads it word for word: name designs neutrally, as participants knew them, without a judgement or a result.`);
+  // Questions ask; a sentence that states how a measure came out, or judges a design, is a result or a prediction.
+  const statements = (text: string) => text.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter((x) => x && !x.endsWith("?"));
+  for (const [where, text] of [
+    ["The title agents see", study.agentTitle ?? ""],
+    ["The research question", study.researchQuestion],
+  ] as const) {
+    const said = statements(text);
+    const predicted = predictionSentences(study, said.join("\n"));
+    // The title's judging words are named above already.
+    const judging = where === "The research question" ? said.filter((x) => judgingWords(x).length && !predicted.includes(x)).map((x) => (x.length > 240 ? `${x.slice(0, 237)}…` : x)) : [];
+    const found = [...predicted, ...judging];
+    if (found.length) out.push(`${where} states how a measure or design turns out: ${found.map((s) => `"${s}"`).join(" ")} Every agent reads it as given: ask the question, and confirm it was written without the results.`);
+  }
+  return out;
+}
+
 // ---------- recordings that stand in for measures ----------
 const TIME_FIELD = /(duration|time|elapsed|seconds|(^|_)(s|sec|ms|min)$)/i;
 const COUNT_FIELD = /(count|(^|_)n(_|$)|num_|number|teleport|error|click|selection|attempt|tries|trial|hits?$|miss)/i;

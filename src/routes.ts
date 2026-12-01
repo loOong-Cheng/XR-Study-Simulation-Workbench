@@ -16,9 +16,9 @@ import { extractProposal } from "./core/proposal.js";
 import { studyWarnings } from "./core/explain.js";
 import { fairnessWarnings } from "./core/fairness.js";
 import type { AgentProtocol, AnalysisOptions, Comparison, Domain, Study } from "./core/types.js";
-import { checkModelSettings, requireThat } from "./core/validation.js";
+import { checkModelSettings, humanFitProblems, requireThat, validateStudy } from "./core/validation.js";
 import { understandStudy, explainResults } from "./assistant.js";
-import { briefOverview, saveBrief } from "./brief.js";
+import { briefOverview, saveBrief, staleBrief } from "./brief.js";
 import { closeExecutor, Executor, liveStatuses, receiptsChanged, type ExecutorEvent } from "./executor/runner.js";
 import { exportRunsReport, importRuns, runRecordPath } from "./executor/archive.js";
 import { LOADING, loadingInto } from "./executor/loading.js";
@@ -48,9 +48,9 @@ import {
   receiptsWithResults,
   workspaceDir,
 } from "./workspace.js";
-import { campaignSummaries, deleteCampaign, forgetSummaries, sameDesignKey, sessionAttempts, writeLabel } from "./history.js";
+import { campaignSummaries, deleteCampaign, forgetSummaries, recordFreezeApproval, sameDesignKey, sessionAttempts, writeLabel } from "./history.js";
 import { installStarter } from "./starters.js";
-import { evidenceOverview, knowledgeDraft, leakCheck, participantKnowledgeOverview, saveKnowledge, sourceText } from "./sources.js";
+import { evidenceOverview, knowledgeDraft, leakCheck, participantKnowledgeOverview, saveKnowledge, sourceText, studyChecks } from "./sources.js";
 
 type Json = (value: unknown, status?: number) => void;
 /**
@@ -301,6 +301,9 @@ export async function handleGet(path: string, url: URL, res: ServerResponse, jso
         problem: ws.problem,
         // Planning warnings (no human values read), e.g. too few people for any significant difference.
         studyWarnings: studyWarnings(ws.study),
+        // What every agent reads of the study (outcome-blind check, judging labels) and whether
+        // human.json fits it: counts and kinds only, never a value (sources.ts → studyChecks).
+        studyChecks: await studyChecks(id, ws.study).catch(() => ({ text: [] as string[], human: [] as string[] })),
         // Per configuration: what it names that the study lacks, so the page can offer to remove it.
         problems: ws.problems,
         // Required capabilities the app or a runtime does not declare (Start refuses those configurations).
@@ -410,14 +413,31 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
     case "/api/workspace/create":
       json(await createStudy(text(body, "name", { optional: true, max: 200 })));
       return true;
-    case "/api/workspace/save":
+    case "/api/workspace/save": {
+      const study = object(body, "study", { optional: true }) as unknown as Study | undefined;
+      // The study as saved before, to tell where the study brief went out of date (labels, removals).
+      const before = study ? await readStudyFolder(id).then((f) => f.study, () => null) : null;
       await saveWorkspace(id, {
-        study: object(body, "study", { optional: true }) as unknown as Study | undefined,
+        study,
         agents: objects(body, "agents", { optional: true, maxItems: 1000 }) as unknown as AgentProtocol[] | undefined,
         comparisons: comparisonsOf(body),
       });
-      json({ saved: true });
+      json({ saved: true, briefNotes: before && study ? await staleBrief(id, before, study).catch(() => [] as string[]) : [] });
       return true;
+    }
+    case "/api/workspace/study-check": {
+      // The Study page's checks of a study as edited, before it is saved (see studyChecks). A study
+      // that is not valid yet gets none: saving says what is wrong.
+      let study: Study;
+      try {
+        study = validateStudy(object(body, "study"));
+      } catch (e) {
+        json({ text: [], human: [], problem: (e as Error).message });
+        return true;
+      }
+      json(await studyChecks(id, study));
+      return true;
+    }
     case "/api/workspace/approve": {
       const ws = await readWorkspace(id);
       requireThat(ws.agents, "Save the agent configurations before approving.");
@@ -437,12 +457,22 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
       if (check) {
         // Warn before repeating a campaign: same configurations, models and sessions.
         const key = sameDesignKey(campaign);
-        json({ duplicates: (await campaignSummaries(id)).filter((c) => c.designKey === key).map((c) => ({ id: c.id, label: c.label, createdAt: c.createdAt })), jobs: campaign.jobs.filter((j) => j.kind === "llm").length });
+        // And before freezing a study the human data does not fit: the analyzer would refuse the
+        // campaign, and a frozen campaign keeps its study (no values, see humanFitProblems).
+        const human = await readHuman(id).catch(() => null);
+        json({
+          duplicates: (await campaignSummaries(id)).filter((c) => c.designKey === key).map((c) => ({ id: c.id, label: c.label, createdAt: c.createdAt })),
+          jobs: campaign.jobs.filter((j) => j.kind === "llm").length,
+          human: human ? humanFitProblems(ws.study, human) : [],
+        });
         return true;
       }
+      // Whether the saved study and configurations were approved as they are frozen now (recorded beside the campaign).
+      const approval = await approvalState(join(ws.dir, "study.json"), ws.study, ws.agents ?? undefined).catch(() => ({ approved: false, current: false, approval: null }));
       await saveCampaign(id, campaign);
       // What the sources hold now, beside the campaign: the executor refuses sessions whose source changed since.
       await saveSourceFingerprints(id, campaign);
+      await recordFreezeApproval(id, campaign.id, approval);
       if (label.trim()) await writeLabel(id, campaign.id, label);
       // The freeze goes ahead; a study device the WebXR runtime does not report is said here too.
       const device = webxrDeviceWarning(ws.study, agents);

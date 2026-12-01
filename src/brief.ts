@@ -44,6 +44,42 @@ export async function briefOverview(id: string, agents: { id: string; sourceIds:
 }
 
 /**
+ * Where the study brief no longer matches the study after a save: design and measure labels that
+ * changed while the brief still uses the old one, and measures or designs that were removed while
+ * the brief still names them. The brief is never changed here; the researcher updates it on
+ * Evidence & knowledge. Empty when the study has no brief file or nothing it says went stale.
+ */
+export async function staleBrief(id: string, before: Study, after: Study): Promise<string[]> {
+  const ws = await readStudyFolder(id);
+  const src = ws.study.sources.find((s) => s.kind === "brief");
+  const rel = src ? ws.manifest.sources?.[src.id] ?? null : null;
+  const where = src && rel ? sourceLocation(ws.dir, src.kind, rel) : null;
+  if (!where?.path) return [];
+  const { file } = await previewFile(ws.dir, where.path, rel);
+  const text = file?.text ?? "";
+  if (!text.trim()) return [];
+  const escape = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const phrase = (x: string) => new RegExp(`(^|[^\\p{L}\\p{N}])${escape(x.trim())}($|[^\\p{L}\\p{N}])`, "giu");
+  // The old name, where it is not part of the new one ("Patterned pulse" inside "Patterned pulse (rhythm)").
+  const says = (old: string, now?: string) => old.trim().length >= 2 && phrase(old).test(now ? text.replace(phrase(now), " ") : text);
+  // A removed measure or design is often named without its explanation ("Presence" for "Presence (the buttons felt real)").
+  const short = (label: string) => label.replace(/\s*\(.*\)\s*$/, "").trim();
+  const out: string[] = [];
+  const pairs = [
+    ...before.conditions.map((c) => ({ kind: "design", old: c.label, now: after.conditions.find((x) => x.id === c.id)?.label })),
+    ...before.outcomes.map((o) => ({ kind: "measure", old: o.label, now: after.outcomes.find((x) => x.id === o.id)?.label })),
+  ];
+  for (const p of pairs) {
+    if (p.now === p.old) continue;
+    if (p.now === undefined) {
+      const named = says(p.old) ? p.old : short(p.old).length >= 3 && says(short(p.old)) ? short(p.old) : null;
+      if (named) out.push(`It still names "${named}", which is no longer a ${p.kind} of the study.`);
+    } else if (says(p.old, p.now)) out.push(`It still says "${p.old}" for the ${p.kind} now called "${p.now}".`);
+  }
+  return out.length ? [`The study brief (${rel}) may be out of date: every configuration that gets it reads it beside the study's own labels. ${out.join(" ")} Update it on Evidence & knowledge.`] : [];
+}
+
+/**
  * Write the brief. It goes to the file the brief is mapped to when that is a Markdown or text file
  * the workbench may write in the study folder, otherwise to agent-brief.md there (or a free name:
  * no other file is ever overwritten), and workspace.json maps it. A study without a brief source

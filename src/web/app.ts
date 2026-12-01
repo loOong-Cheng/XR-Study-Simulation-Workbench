@@ -1,13 +1,13 @@
 // XR Study Sim workbench: Planner (study, agent configs, freeze, continue) →
 // Executor (runtimes, live runs, zip) → Analyzer (figures with significance).
 // The page never requests human reference values while planning.
-import type { AgentProtocol, Comparison, Domain, Study } from "../core/types.js";
+import type { AgentProtocol, Comparison, Domain, Outcome, Study } from "../core/types.js";
 import { agentVsHumanPlot, agreementPlot, correlationPlot, downloadPng, downloadSvg, humanPlot, trajectoryPlot } from "./plots.js";
 import { clippedToScale, focusMark, focusTarget, markdownToHtml, money, plural, type FocusMark } from "./ui.js";
 
 type Page = "home" | "study" | "evidence" | "configs" | "freeze" | "compare" | "executor" | "analyzer" | "continue" | "settings";
 interface WorkspaceInfo { id: string; title: string; suite: string | null; description: string | null; synthetic: boolean; engine: string; hasAgents: boolean; hasHuman: boolean; campaigns: number }
-interface CampaignInfo { id: string; digest: string; createdAt: string; parentDigest: string | null; parentId: string | null; label: string | null; note: string | null; jobs: number; reused: number; done: number; incomplete?: number; failed: number; notStarted: number; running?: number; dropped?: string[]; real: number; simulated: number; costUsd: number | null; unknownCost?: { attempts: number; tokens: number; unpriced?: number }; models: Record<string, { provider: string; model: string; reasoning: string }>; configs?: { id: string; label: string; individual: boolean; runs: number }[]; designKey: string }
+interface CampaignInfo { id: string; digest: string; createdAt: string; parentDigest: string | null; parentId: string | null; label: string | null; note: string | null; jobs: number; reused: number; done: number; incomplete?: number; failed: number; notStarted: number; running?: number; dropped?: string[]; real: number; simulated: number; costUsd: number | null; unknownCost?: { attempts: number; tokens: number; unpriced?: number }; models: Record<string, { provider: string; model: string; reasoning: string }>; configs?: { id: string; label: string; individual: boolean; runs: number }[]; designKey: string; approval?: { state: "approved" | "changed-since-approval" | "not-approved"; approvedAt: string | null; note: string | null } | null }
 interface Attempt { attempt: number; status: string; error: string | null; toolCalls: number; tokensIn: number | null; tokensOut: number | null; costUsd: number | null; cost: string | null; simulated: boolean | null; durationMs?: number | null; counts: boolean }
 interface WorkspaceView {
   id: string; study: Study; agents: AgentProtocol[]; agentsSaved: boolean; comparisons: Comparison[];
@@ -24,7 +24,10 @@ interface WorkspaceView {
   problems?: ConfigProblem[];
   /** Required capabilities that the app or a runtime does not declare (those configurations cannot start as agents). */
   capabilityWarnings?: string[];
+  /** The saved study's checks: what every agent reads of it (outcome-blind), and whether human.json fits it (no values). */
+  studyChecks?: StudyChecks;
 }
+interface StudyChecks { text: string[]; human: string[] }
 interface ConfigProblem { configId: string; label: string; unknownSources: string[]; unknownOutcomes: string[]; unknownCases: string[]; message: string | null }
 interface Settings { assistant: { kind: string; model: string }; forecasting: { provider: string; model: string; reasoning: string }; runtimes: Record<string, { command?: string; args?: string[]; instructions?: string; capabilities?: string[]; timeoutMinutes?: number; maxParallel?: number; note?: string }>; chromePath: string; claudePath?: string; concurrency: number; jobTimeoutMinutes: number }
 interface RuntimeStatus { id: string; label: string; available: boolean; builtIn: boolean; message: string; maxParallel?: number }
@@ -52,6 +55,19 @@ let ws: WorkspaceView | null = null;
 let study: Study | null = null;
 let agents: AgentProtocol[] = [];
 let saved = "";
+/** The Study page's checks of the study as edited (for: the study they were made for); see checkStudySoon. */
+let liveChecks: (StudyChecks & { for: string }) | null = null;
+let checkTimer: ReturnType<typeof setTimeout> | undefined;
+/** The study (as JSON) whose check was last asked for, so a redraw does not ask again. */
+let checkAsked = "";
+/** Measured inputs that "Before" forecast timing took from configurations, put back if it is switched back before saving. */
+let timingStash: Record<string, string[]> | null = null;
+/** Ranges that the rank scale took from measures, put back if the scale changes again before saving. */
+let rangeStash = new Map<string, [number, number]>();
+/** Measures removed since the last save, with their place and what configurations had of them, to restore before saving. */
+let removedOutcomes: { outcome: Outcome; index: number; familyWeight: number | undefined; targets: string[]; inputs: string[] }[] = [];
+/** Where the study brief went out of date at the last save (labels changed, measures removed). */
+let briefNotes: string[] = [];
 let settings: Settings | null = null;
 let runtimes: RuntimeStatus[] = [];
 let showAllRuntimes = false;
@@ -436,6 +452,8 @@ async function openWorkspace(id: string) {
   saved = ws.agentsSaved ? JSON.stringify({ study, agents }) : "";
   baseline = JSON.stringify({ study, agents });
   comparisons = structuredClone(ws.comparisons);
+  forgetStudyEdits();
+  briefNotes = [];
   runtimes = await api(`runtimes?id=${encodeURIComponent(id)}`);
   // Nothing chosen for another study carries over: document, participants file, drafts, edits, selections.
   doc = null;
@@ -832,6 +850,8 @@ function templates() {
 const WEBXR_PROFILE = "webxr-desktop-browser-1280x720";
 /** The server's warnings without its device warning, which the website shows as its own notice. */
 const fairnessList = () => (ws?.warnings ?? []).filter((w) => !w.startsWith("The study's device is"));
+/** Fairness warnings and the outcome-blind check of what every agent reads of the saved study, each once (Freeze page). */
+const freezeChecks = () => [...new Set([...fairnessList(), ...(ws?.studyChecks?.text ?? [])])];
 function usesWebxr() {
   return !!study && agents.some((a) => a.tools.includes("xr-interact") && (a.runtime ?? ws?.runtimes[a.id]) === "webxr");
 }
@@ -959,6 +979,11 @@ async function loadEvidence() {
   }
   render();
 }
+/** Where the study brief went out of date at the last save (renamed or removed designs and measures), until it is saved again or dismissed. */
+function briefNotesNotice(withLink: boolean) {
+  if (!briefNotes.length) return "";
+  return `<div class="notice">${briefNotes.map((n) => esc(n)).join("<br>")}<div class="actions">${withLink ? btn("goto:evidence", "Edit the brief on Evidence & knowledge") : ""}${btn("dismiss-brief-notes", "Dismiss")}</div></div>`;
+}
 /** The study brief: what every configuration gets. Edit its text, or write it when the study has none. */
 function briefCard() {
   const b = brief;
@@ -969,7 +994,7 @@ function briefCard() {
   const pending = briefDraft !== null ? `<p class="caption">A brief drafted by Understand study is waiting: it is written when you save the study.</p>` : "";
   return `<div class="card"><div class="card-heading"><div><h2>Study brief — what every configuration gets</h2><p class="caption">The description agents read first: the task, designs, procedure and measures as participants experienced them, without any results. Understand study drafts it from your document; you can also write it here.</p></div><span class="tag">brief</span></div>
     ${has ? `<p class="caption">${esc(b!.path)} · ${(b!.bytes / 1024).toFixed(1)} KB · sha256 ${esc(b!.sha256!.slice(0, 16))}… · <a href="/api/workspace/source?id=${encodeURIComponent(ws!.id)}&source=${encodeURIComponent(b!.id)}" target="_blank" rel="noopener">open full text</a> · ${usedText(b!.id)}</p>` : `<div class="notice">No study brief yet, so no configuration can run as an agent.${b?.path ? ` (${esc(b.path)} is missing or empty.)` : ""} Write it below${studyUnderstood() ? "" : ", or let Understand study draft it from your document"}.</div>`}
-    ${pending}${writing ? form : `<div class="actions">${btn("brief-edit", has ? "Edit text" : "Write the brief", next === "brief-edit")}</div>${has ? `${leakNotice(b!.check, "The brief must not contain the study's results.")}<pre class="preview">${esc(b!.preview)}${b!.truncated ? "\n…" : ""}</pre>` : ""}`}</div>`;
+    ${briefNotesNotice(false)}${pending}${writing ? form : `<div class="actions">${btn("brief-edit", has ? "Edit text" : "Write the brief", next === "brief-edit")}</div>${has ? `${leakNotice(b!.check, "The brief must not contain the study's results.")}<pre class="preview">${esc(b!.preview)}${b!.truncated ? "\n…" : ""}</pre>` : ""}`}</div>`;
 }
 /** Planner tab: the evidence agents may get, what is in it, who gets it, and an outcome-blind check. */
 function renderEvidence() {
@@ -1047,12 +1072,12 @@ function renderStudy() {
           }<div class="actions">${btn("use-draft", u.brief ? "Use this draft and brief for this study" : "Use this draft for this study", true)}${btn("discard-draft", "Discard draft")}</div>`
         : ""
     }${briefDraft !== null ? '<p class="caption">The drafted study brief is saved with the study when you press Save study.</p>' : ""}</div>
-    <div class="grid"><section><div class="card"><h2>Study</h2><label class="field">Title<input data-edit="title" data-id="study" value="${esc(s.title)}"></label><label class="field">Research questions about the human study (every agent gets them)<textarea data-edit="rq" data-id="study" rows="4">${esc(s.researchQuestion)}</textarea></label>${(ws.warnings ?? []).filter((w) => w.startsWith("The research question")).map((w) => `<p class="caption warn">${esc(w)}</p>`).join("")}
+    <div class="grid"><section><div class="card"><h2>Study</h2><label class="field">Title<input data-edit="title" data-id="study" value="${esc(s.title)}"></label><label class="field">Research questions about the human study (every agent gets them)<textarea data-edit="rq" data-id="study" rows="4">${esc(s.researchQuestion)}</textarea></label>
     <label class="field">Questions about the agents (never sent to agents)<textarea data-edit="agent-questions" data-id="study" rows="2" placeholder="e.g. Which agent configurations reproduce these differences?">${esc(s.agentQuestions ?? "")}</textarea></label>
-    <label class="field">Title agents see<input data-edit="agent-title" data-id="study" value="${esc(s.agentTitle ?? "")}" placeholder="An XR user study"></label><p class="caption">Agents never see the study's own title, which may name the result or the data (such as "synthetic"). Leave this empty for the neutral "An XR user study".</p>
+    <label class="field">Title agents see<input data-edit="agent-title" data-id="study" value="${esc(s.agentTitle ?? "")}" placeholder="An XR user study"></label><p class="caption">Agents never see the study's own title, which may name the result or the data (such as "synthetic"). Leave this empty for the neutral "An XR user study".</p>${textChecksNotice()}
     <div class="row"><label class="field">Design<select data-edit="design" data-id="study"><option value="within-subjects" ${s.design === "within-subjects" ? "selected" : ""}>Within-subjects</option><option value="between-subjects" ${s.design === "between-subjects" ? "selected" : ""}>Between-subjects</option></select></label><label class="field">Forecast timing<select data-edit="timing" data-id="study"><option value="after-experience" ${s.predictionTiming === "after-experience" ? "selected" : ""}>After the study (measured data may be inputs)</option><option value="before-experience" ${s.predictionTiming === "before-experience" ? "selected" : ""}>Before (no measured data as input)</option></select></label></div>
     <div class="row"><label class="field">Engine<select data-edit="engine" data-id="study">${["unreal", "unity", "custom"].map((v) => `<option ${s.runtime.engine === v ? "selected" : ""}>${v}</option>`).join("")}</select></label><label class="field">Agent observation<select data-edit="observation" data-id="study"><option value="mono" ${s.runtime.observation === "mono" ? "selected" : ""}>Single image (mono)</option><option value="stereo-pair" ${s.runtime.observation === "stereo-pair" ? "selected" : ""}>Left/right pair (stereo)</option></select></label></div>
-    <label class="field">Device<input data-edit="device" data-id="study" value="${esc(s.runtime.deviceProfile)}"></label>${webxrProfileHint()}${webxrStereoHint()}</div></section>
+    <label class="field">Device<input data-edit="device" data-id="study" value="${esc(s.runtime.deviceProfile)}"></label>${webxrProfileHint()}${webxrStereoHint()}${engineHint()}</div></section>
     <aside><div class="card"><h2>At a glance</h2><div class="fact"><span>Designs (independent variable)</span><strong>${s.conditions.length}</strong></div><div class="fact"><span>Measures (dependent variables)</span><strong>${s.outcomes.length}</strong></div><div class="fact"><span>Participants</span><strong>${s.participants.length}</strong></div><div class="fact"><span>Participant information</span><strong>${covariates.length}</strong></div><div class="fact"><span>Approval</span><strong>${ws.approval.current ? "approved" : ws.approval.approved ? "changed since approval" : "not yet"}</strong></div></div></aside></div>
     <div class="card"><h2>Independent variables</h2><p class="caption">Designs people experienced (levels of the manipulated variable). Participant background agents may be given is managed on <strong>Evidence &amp; knowledge</strong>.</p><div class="table-scroll"><table class="edit-table"><thead><tr><th>Design ID</th><th>Label</th><th>Tasks</th></tr></thead><tbody>${s.conditions
       .map((c) => `<tr><td>${esc(c.id)}</td><td>${input("condition", c.id, c.label)}</td><td class="wrap">${esc(s.cases.filter((x) => x.conditionId === c.id).map((x) => x.label).join(" · "))}</td></tr>`)
@@ -1061,7 +1086,7 @@ function renderStudy() {
         ? `<div class="table-scroll"><table><thead><tr><th>Participant information</th><th>Kind</th><th>Allowed fields</th></tr></thead><tbody>${covariates.map((c) => `<tr><td>${esc(c.label)}</td><td>${esc(c.kind)}</td><td>${esc(c.fields?.join(", ") ?? "—")}</td></tr>`).join("")}</tbody></table></div>`
         : ""
     }</div>
-    <div class="card"><h2>Dependent variables</h2><p class="caption">What was measured. Each agent configuration predicts some of these; with forecasts after the study, a configuration may also receive some of them as measured inputs (a dependent variable used as an independent one). Family weight is shared by the measures of a family. A range (for example 1–7) is optional: values outside it are refused and intervals are clipped to it. A count is a whole number per person (for example collisions).</p>${ws.studyWarnings?.length ? `<div class="notice">${ws.studyWarnings.map((w) => esc(w)).join("<br>")}</div>` : ""}<div class="table-scroll"><table class="edit-table"><thead><tr><th>ID</th><th>Measure</th><th>Domain</th><th>Unit · range</th><th>Scale · mean</th><th>Family</th><th>Family weight</th><th>Weight</th><th></th></tr></thead><tbody>${s.outcomes
+    <div class="card"><h2>Dependent variables</h2><p class="caption">What was measured. Each agent configuration predicts some of these; with forecasts after the study, a configuration may also receive some of them as measured inputs (a dependent variable used as an independent one). Family weight is shared by the measures of a family. A range (for example 1–7) is optional: values outside it are refused and intervals are clipped to it. A count is a whole number per person (for example collisions).</p>${ws.studyWarnings?.length ? `<div class="notice">${ws.studyWarnings.map((w) => esc(w)).join("<br>")}</div>` : ""}${humanFitNotice()}${planChangeNotice()}${removedNotice()}<div class="table-scroll"><table class="edit-table"><thead><tr><th>ID</th><th>Measure</th><th>Domain</th><th>Unit · range</th><th>Scale · mean</th><th>Family</th><th>Family weight</th><th>Weight</th><th></th></tr></thead><tbody>${s.outcomes
       .map(
         (o) =>
           `<tr><td>${esc(o.id)}</td><td>${input("outcome-label", o.id, o.label)}${o.components ? `<small class="items">items (${o.componentWeights ? "weighted " : ""}${o.componentRule === "sum" ? "sum" : "mean"}): ${esc(o.components.join(", "))}</small>` : ""}</td><td>${choice("outcome-domain", o.id, o.domain, ["objective", "subjective"])}</td><td>${input("outcome-unit", o.id, o.unit)}${o.scale === "rank" ? "" : `<input type="text" class="range-input" data-edit="outcome-range" data-id="${esc(o.id)}" value="${o.range ? `${o.range[0]}–${o.range[1]}` : ""}" placeholder="range, e.g. 1–7" title="Lowest and highest possible value (optional). Values outside it are refused; intervals are clipped to it." aria-label="Range of ${esc(o.label)}">`}</td><td>${choice("outcome-scale", o.id, o.scale, ["continuous", "proportion", "ordinal", "rank", "count"])} ${choice("outcome-aggregation", o.id, o.aggregation, ["arithmetic", "geometric"])}</td><td>${esc(o.family)}</td><td>${input("family-weight", o.family, s.analysis.familyWeights[o.family], "number")}</td><td>${input("outcome-weight", o.id, o.weight, "number")}</td><td>${btn(`remove-outcome:${o.id}`, "Remove")}</td></tr>`,
@@ -1070,8 +1095,55 @@ function renderStudy() {
     <div class="card"><h2>Participants and orders</h2><p class="caption">${s.participants.length} people. IDs and design orders only.</p><div class="table-scroll"><table><thead><tr><th>Order</th><th>People</th><th>IDs</th></tr></thead><tbody>${[...orders]
       .map(([o, ids]) => `<tr><td>${esc(o)}</td><td>${ids.length}</td><td class="wrap">${esc(ids.join(", "))}</td></tr>`)
       .join("")}</tbody></table></div></div>
-    <div class="actions sticky">${btn("save", unsaved() || briefDraft !== null ? "Save study" : "Saved", next === "save")}${btn("download-study", "Download study.json")}${btn("import-study", "Load study.json")}${btn("goto:evidence", "Evidence & knowledge →", next === "evidence")}</div>`
+    ${briefNotesNotice(true)}<div class="actions sticky">${btn("save", unsaved() || briefDraft !== null ? "Save study" : "Saved", next === "save")}${btn("download-study", "Download study.json")}${btn("import-study", "Load study.json")}${btn("goto:evidence", "Evidence & knowledge →", next === "evidence")}</div>`
   );
+}
+/** What every agent reads of the study, checked as edited: participant IDs, numbers equal to human means, judging labels, stated results, words about agents. */
+function textChecksNotice() {
+  const list = currentChecks().text;
+  return list.length ? `<div class="notice"><strong>Every agent reads this.</strong><ul class="notes">${list.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>` : "";
+}
+/** Whether human.json fits the study as edited; kinds and counts only, never values. */
+function humanFitNotice() {
+  const list = currentChecks().human;
+  if (!list.length) return "";
+  return `<div class="notice"><strong>The human data (human.json) does not fit the study as it is here.</strong><ul class="notes">${list.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>The analyzer refuses data that does not fit, and a frozen campaign keeps the study it was frozen with: correct this before freezing. Which values do not fit is not shown, so the results stay hidden.</div>`;
+}
+/**
+ * Changes to the analysis plan (and to what agents are told about it) while campaigns exist: they
+ * apply only to campaigns frozen after saving, which are then told and scored differently.
+ */
+function planChangeNotice() {
+  if (!ws || !study || !ws.campaigns.length) return "";
+  const was = ws.study;
+  const changes: string[] = [];
+  const show = (x: unknown) => (Array.isArray(x) ? x.join("–") : x === undefined || x === null || x === "" ? "none" : String(x));
+  if (was.design !== study.design) changes.push(`design ${was.design} → ${study.design}`);
+  if (was.predictionTiming !== study.predictionTiming) changes.push(`forecast timing ${was.predictionTiming} → ${study.predictionTiming}`);
+  for (const o of study.outcomes) {
+    const before = was.outcomes.find((x) => x.id === o.id);
+    if (!before) continue;
+    for (const [key, what] of [["domain", "domain"], ["scale", "scale"], ["aggregation", "mean"], ["range", "range"], ["weight", "weight"], ["unit", "unit"]] as const)
+      if (show(before[key]) !== show(o[key])) changes.push(`${o.label}: ${what} ${show(before[key])} → ${show(o[key])}`);
+  }
+  for (const o of was.outcomes) if (!study.outcomes.some((x) => x.id === o.id)) changes.push(`${o.label} removed`);
+  for (const [family, w] of Object.entries(study.analysis.familyWeights)) if (was.analysis.familyWeights[family] !== undefined && was.analysis.familyWeights[family] !== w) changes.push(`family ${family}: weight ${was.analysis.familyWeights[family]} → ${w}`);
+  if (!changes.length) return "";
+  const n = ws.campaigns.length;
+  return `<div class="notice"><strong>Analysis plan changed after ${n === 1 ? "a campaign was" : `${n} campaigns were`} frozen:</strong> ${esc(changes.join("; "))}. Frozen campaigns keep the study they were frozen with. These changes apply only to campaigns frozen after saving, whose agents are told and scored differently, so their results are not comparable one to one. Change the plan only to correct a mistake, and say why in the new campaign's label.</div>`;
+}
+/** Measures removed since the last save: Restore puts one back with what configurations had of it. */
+function removedNotice() {
+  if (!removedOutcomes.length) return "";
+  return `<div class="notice">Removed, not saved yet: ${removedOutcomes.map((r) => `${esc(r.outcome.label)} ${btn(`restore-outcome:${r.outcome.id}`, "Restore", false, `aria-label="Restore ${esc(r.outcome.label)}"`)}`).join(" ")}</div>`;
+}
+/** Engine decides the runtime only for app configurations without their own: say which ones it does not change. */
+function engineHint() {
+  if (!study || !ws) return "";
+  const engineRuntime = study.runtime.engine === "unreal" ? "unreal" : study.runtime.engine === "unity" ? "unity" : "webxr";
+  const own = agents.filter((a) => a.tools.includes("xr-interact") && a.runtime && a.runtime !== engineRuntime);
+  if (!own.length) return "";
+  return `<p class="caption">Engine sets the runtime only of app configurations without their own. ${esc(own.map((a) => `${a.label} (${a.runtime})`).join(", "))} ${own.length === 1 ? "keeps its" : "keep their"} own runtime whatever is chosen here.</p>`;
 }
 /**
  * The Study page's next sensible step, which alone gets the primary button: choose a document,
@@ -1265,6 +1337,13 @@ const defaultRunsOf = (a: AgentProtocol) => (isIndividual(a) ? newRepetitions : 
 const runsOf = (a: AgentProtocol) => a.repetitions ?? defaultRunsOf(a);
 
 /** All campaigns of the study as a tree (continuations under their parent), with labels, progress and cost. */
+/** Whether the study was approved when a campaign was frozen (recorded since this version; none for older campaigns and starters). */
+function approvalText(c: CampaignInfo) {
+  const a = c.approval;
+  if (!a) return '<span title="Not recorded: frozen before approvals were recorded with campaigns, or a starter campaign">—</span>';
+  const when = a.approvedAt ? ` (${esc(new Date(a.approvedAt).toLocaleDateString())})` : "";
+  return a.state === "approved" ? `approved${when}` : a.state === "changed-since-approval" ? `<span class="warn">changed since approval${when}</span>` : '<span class="warn">not approved</span>';
+}
 function campaignHistory() {
   if (!ws || !ws.campaigns.length) return `<div class="card"><h2>Campaigns</h2><p class="caption">None yet.</p></div>`;
   const children = new Map<string | null, CampaignInfo[]>();
@@ -1277,12 +1356,12 @@ function campaignHistory() {
     for (const c of (children.get(parent) ?? []).sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       // A continuation repeats its parent's design on purpose; only unrelated repeats are flagged.
       const same = ws!.campaigns.some((x) => x.id !== c.id && x.designKey === c.designKey && x.parentId !== c.id && c.parentId !== x.id);
-      rows.push(`<tr class="${c.id === campaignId ? "selected-row" : ""}"><td><span class="indent-${Math.min(depth, 4)}">${depth ? "↳ " : ""}</span><input class="label-input" data-campaign-label="${esc(c.id)}" value="${esc(c.label ?? "")}" placeholder="${esc(campaignName({ ...c, label: null }))}" aria-label="Label of campaign ${esc(c.id)}">${c.note ? `<br><span class="small">${esc(c.note)}</span>` : ""}${same ? `<br><span class="small warn">Same configurations as another campaign</span>` : ""}</td><td class="small">${esc(new Date(c.createdAt).toLocaleString())}</td><td>${c.jobs}${c.reused ? `<br><span class="small">${c.reused} reused</span>` : ""}</td><td>${c.done}${c.incomplete ? `<br><span class="small">+ ${c.incomplete} incomplete</span>` : ""}</td><td>${c.failed}</td><td>${c.notStarted}</td><td>${c.real}${c.simulated ? ` + ${c.simulated} sim` : ""}</td><td>${money(c.costUsd)}${c.unknownCost?.attempts ? `<br><span class="small">+ ${plural(c.unknownCost.attempts, "attempt")} with unknown cost (${fmtTokens(c.unknownCost.tokens)} tokens${c.unknownCost.unpriced ? `; ${c.unknownCost.unpriced} with no price for the model` : ""})</span>` : ""}</td><td>${c.id === campaignId ? `<button class="button current" data-action="use-campaign:${esc(c.id)}" aria-pressed="true">Shown</button>` : btn(`use-campaign:${c.id}`, "Show", false, 'aria-pressed="false"')} ${btn(`delete-campaign:${c.id}`, "Delete")}</td></tr>`);
+      rows.push(`<tr class="${c.id === campaignId ? "selected-row" : ""}"><td><span class="indent-${Math.min(depth, 4)}">${depth ? "↳ " : ""}</span><input class="label-input" data-campaign-label="${esc(c.id)}" value="${esc(c.label ?? "")}" placeholder="${esc(campaignName({ ...c, label: null }))}" aria-label="Label of campaign ${esc(c.id)}">${c.note ? `<br><span class="small">${esc(c.note)}</span>` : ""}${same ? `<br><span class="small warn">Same configurations as another campaign</span>` : ""}</td><td class="small">${esc(new Date(c.createdAt).toLocaleString())}</td><td>${c.jobs}${c.reused ? `<br><span class="small">${c.reused} reused</span>` : ""}</td><td>${c.done}${c.incomplete ? `<br><span class="small">+ ${c.incomplete} incomplete</span>` : ""}</td><td>${c.failed}</td><td>${c.notStarted}</td><td>${c.real}${c.simulated ? ` + ${c.simulated} sim` : ""}</td><td class="small">${approvalText(c)}</td><td>${money(c.costUsd)}${c.unknownCost?.attempts ? `<br><span class="small">+ ${plural(c.unknownCost.attempts, "attempt")} with unknown cost (${fmtTokens(c.unknownCost.tokens)} tokens${c.unknownCost.unpriced ? `; ${c.unknownCost.unpriced} with no price for the model` : ""})</span>` : ""}</td><td>${c.id === campaignId ? `<button class="button current" data-action="use-campaign:${esc(c.id)}" aria-pressed="true">Shown</button>` : btn(`use-campaign:${c.id}`, "Show", false, 'aria-pressed="false"')} ${btn(`delete-campaign:${c.id}`, "Delete")}</td></tr>`);
       walk(c.id, depth + 1);
     }
   };
   walk(null, 0);
-  return `<div class="card"><h2>Campaigns</h2><p class="caption">Every freeze makes a campaign; continuations appear under the campaign they continue. Type a label to name one. "Show" picks the campaign the executor and analyzer use.</p><div class="table-scroll"><table><thead><tr><th>Label</th><th>Frozen</th><th>Sessions</th><th>Done</th><th>Failed</th><th>Not run</th><th>Real + sim results</th><th>Cost</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table></div>${ws.campaigns.length > 1 ? campaignComparison() : ""}</div>`;
+  return `<div class="card"><h2>Campaigns</h2><p class="caption">Every freeze makes a campaign; continuations appear under the campaign they continue. Type a label to name one. "Show" picks the campaign the executor and analyzer use.</p><div class="table-scroll"><table><thead><tr><th>Label</th><th>Frozen</th><th>Sessions</th><th>Done</th><th>Failed</th><th>Not run</th><th>Real + sim results</th><th>Approval</th><th>Cost</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table></div>${ws.campaigns.length > 1 ? campaignComparison() : ""}</div>`;
 }
 /** The two campaigns to compare: chosen ones, else the campaign shown and the one it continues. */
 function comparedCampaigns() {
@@ -1341,8 +1420,12 @@ function renderFreeze() {
     }${
       // Fairness of what agents get, as last saved (fairness.ts): a configuration comparison should change one ingredient.
       // The server's device warning is left out: the notice above says it and follows unsaved edits.
-      fairnessList().length
-        ? `<div class="notice"><strong>Before freezing, check what the agents get${unsaved() ? " (as last saved)" : ""}:</strong><ul class="notes">${fairnessList().map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>`
+      freezeChecks().length
+        ? `<div class="notice"><strong>Before freezing, check what the agents get${unsaved() ? " (as last saved)" : ""}:</strong><ul class="notes">${freezeChecks().map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>`
+        : ""
+    }${
+      ws.studyChecks?.human.length
+        ? `<div class="notice"><strong>The human data (human.json) does not fit the saved study.</strong><ul class="notes">${ws.studyChecks.human.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>The analyzer would refuse a campaign frozen now, and the campaign keeps this study. Correct it on Study &amp; variables (or human.json) first.</div>`
         : ""
     }${
       agents.every((a) => a.repetitions) ? `<div class="notice">Runs per participant changes nothing here: every configuration has a fixed run count. Clear a Runs box to make it follow runs per participant.</div>` : ""
@@ -2100,6 +2183,9 @@ async function action(name: string) {
     case "discard-draft":
       understanding = null;
       break;
+    case "dismiss-brief-notes":
+      briefNotes = [];
+      break;
     case "save": {
       const wrote = await saveStudy();
       toast(wrote ? `Saved to the study folder, with the study brief (${wrote}).` : "Saved to the study folder.");
@@ -2115,7 +2201,15 @@ async function action(name: string) {
     case "remove-outcome": {
       const o = study!.outcomes.find((x) => x.id === arg)!;
       if (study!.outcomes.length === 1) throw new Error("A study needs at least one measure.");
-      if (!confirm(`Remove the measure "${o.label}"? Configurations stop predicting or receiving it. Frozen campaigns keep it; human data for it is no longer used.`)) break;
+      if (!confirm(`Remove the measure "${o.label}"? Configurations stop predicting or receiving it. Frozen campaigns keep it; human data for it is no longer used.\n\nUntil you save, "Restore" on this page brings it back. After saving, it comes back only with Load study.json (a study.json that has it) or by editing study.json.`)) break;
+      // Kept aside until the study is saved, with what each configuration had of it.
+      removedOutcomes.push({
+        outcome: structuredClone(o),
+        index: study!.outcomes.indexOf(o),
+        familyWeight: study!.analysis.familyWeights[o.family],
+        targets: agents.filter((a) => a.targets?.includes(arg)).map((a) => a.id),
+        inputs: agents.filter((a) => a.inputs?.includes(arg)).map((a) => a.id),
+      });
       study!.outcomes = study!.outcomes.filter((x) => x.id !== arg);
       if (!study!.outcomes.some((x) => x.family === o.family)) delete study!.analysis.familyWeights[o.family];
       for (const a of agents) {
@@ -2124,7 +2218,24 @@ async function action(name: string) {
         if (a.inputs) a.inputs = a.inputs.filter((x) => x !== arg);
         if (a.inputs && !a.inputs.length) delete a.inputs;
       }
-      toast(`Removed ${o.label}. Save to keep it.`);
+      toast(`Removed ${o.label}. Save to keep it, or Restore it before saving.`);
+      checkStudySoon();
+      break;
+    }
+    case "restore-outcome": {
+      const r = removedOutcomes.find((x) => x.outcome.id === arg);
+      if (!r || study!.outcomes.some((x) => x.id === arg)) break;
+      study!.outcomes.splice(Math.min(r.index, study!.outcomes.length), 0, r.outcome);
+      if (r.familyWeight !== undefined && study!.analysis.familyWeights[r.outcome.family] === undefined) study!.analysis.familyWeights[r.outcome.family] = r.familyWeight;
+      // Back to the configurations that had it (and still exist), as target or input.
+      for (const a of agents) {
+        if (r.targets.includes(a.id) && a.targets && !a.targets.includes(arg)) a.targets.push(arg);
+        if (r.inputs.includes(a.id) && study!.predictionTiming === "after-experience") a.inputs = [...(a.inputs ?? []), arg].filter((x, i, all) => all.indexOf(x) === i);
+      }
+      // A configuration left with no targets predicts every measure (targets absent), so it gets the measure back anyway.
+      removedOutcomes = removedOutcomes.filter((x) => x !== r);
+      toast(`${r.outcome.label} is back.`);
+      checkStudySoon();
       break;
     }
     case "use-webxr-profile":
@@ -2148,8 +2259,16 @@ async function action(name: string) {
         const other = loaded.id && loaded.id !== ws!.study.id ? loaded.id : null;
         const wasSynthetic = !!study?.synthetic;
         study = { ...loaded, id: ws!.study.id };
+        // Planned contrasts name configurations; those of another study's configurations are left
+        // out here (they are not shown on any page, and saving would refuse them).
+        const contrasts = Array.isArray(study.analysis?.contrasts) ? study.analysis.contrasts : [];
+        const unknown = contrasts.filter((c) => !agents.some((a) => a.id === c?.baseline) || !agents.some((a) => a.id === c?.candidate));
+        if (unknown.length) study.analysis = { ...study.analysis, contrasts: contrasts.filter((c) => !unknown.includes(c)) };
+        forgetStudyEdits();
         followStudyKind(wasSynthetic, !!study.synthetic);
-        toast(other ? `Loaded. The file's study ID "${other}" was replaced by this study's ID "${ws!.study.id}". Save to keep it.` : "Loaded. Save to keep it.");
+        const dropped = unknown.length ? ` ${unknown.length === 1 ? "Its planned contrast" : `${unknown.length} of its planned contrasts`} (${unknown.map((c) => `${c?.candidate} vs ${c?.baseline}`).join(", ")}) named configurations this study does not have and ${unknown.length === 1 ? "was" : "were"} left out.` : "";
+        toast(other ? `Loaded. The file's study ID "${other}" was replaced by this study's ID "${ws!.study.id}".${dropped} Save to keep it.` : `Loaded.${dropped} Save to keep it.`);
+        checkStudySoon();
       }
       break;
     }
@@ -2210,7 +2329,9 @@ async function action(name: string) {
       if (problemBlock()) throw new Error(`Freezing waits: ${problemBlock()}`);
       if (ws!.problem && !unsaved()) throw new Error("Freezing waits: the saved agent configurations do not fit the saved study (see the notice at the top). Fix them on Agent configurations and save.");
       if (unsaved() || briefDraft !== null) await saveStudy();
-      const check = await api<{ duplicates: { id: string; label: string | null; createdAt: string }[]; jobs: number }>("workspace/freeze", { id: ws!.id, repetitions: newRepetitions, check: true });
+      const check = await api<{ duplicates: { id: string; label: string | null; createdAt: string }[]; jobs: number; human?: string[] }>("workspace/freeze", { id: ws!.id, repetitions: newRepetitions, check: true });
+      // The analyzer would refuse this campaign, and it keeps the study it is frozen with.
+      if (check.human?.length && !confirm(`The human data (human.json) does not fit this study:\n\n${check.human.map((h) => `• ${h}`).join("\n")}\n\nThe analyzer refuses a campaign whose human data does not fit, and a frozen campaign keeps its study, so a wrong range or scale cannot be fixed afterwards: every session would have to run again in a new campaign. Correct the study (Study & variables) or human.json first.\n\nOK freezes anyway.`)) break;
       if (check.duplicates.length) {
         const d = check.duplicates.at(-1)!;
         const name = d.label ?? `campaign ${d.id.slice(9, 17)}`;
@@ -2227,7 +2348,7 @@ async function action(name: string) {
       await refreshWorkspace();
       showCampaign(r.campaignId);
       page = "executor";
-      toast(`Campaign frozen with ${r.jobs} sessions. The executor now shows it.`);
+      toast(`Campaign frozen with ${r.jobs} sessions${ws!.approval.current ? "" : `, ${ws!.approval.approved ? "changed since approval" : "without approval"} (recorded with the campaign)`}. The executor now shows it.`);
       break;
     }
     case "delete-campaign": {
@@ -2403,10 +2524,13 @@ async function action(name: string) {
         checkSavable();
         await api("workspace/save", { id: ws!.id, study, agents });
         saved = JSON.stringify({ study, agents });
+        forgetStudyEdits();
       }
       const r = await api<{ path: string }>("workspace/brief-save", { id: ws!.id, text });
       briefEdit = null;
       briefDraft = null;
+      // The brief was rewritten: what it said before no longer applies.
+      briefNotes = [];
       await refreshWorkspace();
       await loadEvidence();
       toast(`Study brief saved (${r.path}). Every configuration that gets the brief reads it.`);
@@ -2584,15 +2708,97 @@ async function action(name: string) {
     }
   }
 }
+/**
+ * Set the forecast timing. Forecasts before the study cannot use data measured in it, so "Before"
+ * takes the measured inputs from configurations: it asks first, naming them, and keeps them aside
+ * so that switching back before saving puts them back. False when you cancel.
+ */
+function changeTiming(to: Study["predictionTiming"]): boolean {
+  if (!study) return false;
+  const name = (id: string) => study!.outcomes.find((o) => o.id === id)?.label ?? id;
+  if (to === "before-experience") {
+    const losing = agents.filter((a) => a.inputs?.length);
+    if (losing.length) {
+      if (!confirm(`Forecasts before the study cannot use data measured in it. ${losing.length === 1 ? "This configuration gets" : "These configurations get"} measured data as input and would lose it:\n\n${losing.map((a) => `• ${a.label}: ${a.inputs!.map(name).join(", ")}`).join("\n")}\n\n${losing.length === 1 ? "Its name and rationale stay as they are: rename it on Agent configurations if it no longer fits." : "Their names and rationales stay as they are: rename them on Agent configurations if they no longer fit."} Switching back to "After the study" before saving puts the inputs back.\n\nOK sets the timing to Before.`)) return false;
+      timingStash = { ...(timingStash ?? {}), ...Object.fromEntries(losing.map((a) => [a.id, [...a.inputs!]])) };
+      losing.forEach((a) => delete a.inputs);
+      toast(`Forecast timing: before the study. ${losing.map((a) => a.label).join(", ")} no longer get${losing.length === 1 ? "s" : ""} measured data; switch back before saving to put it back.`);
+    }
+  } else if (timingStash) {
+    // Back before saving: the inputs return to the configurations and measures that still exist.
+    const back: string[] = [];
+    for (const a of agents) {
+      const ids = (timingStash[a.id] ?? []).filter((x) => study!.outcomes.some((o) => o.id === x));
+      if (ids.length && !a.inputs?.length) {
+        a.inputs = ids;
+        back.push(a.label);
+      }
+    }
+    timingStash = null;
+    if (back.length) toast(`Measured inputs are back for ${back.join(", ")}.`);
+  }
+  study.predictionTiming = to;
+  return true;
+}
+/** What the Study page kept to undo edits (inputs, ranges, removed measures) and its live checks: gone once saved or loaded. */
+function forgetStudyEdits() {
+  timingStash = null;
+  rangeStash = new Map();
+  removedOutcomes = [];
+  liveChecks = null;
+  checkAsked = "";
+  if (checkTimer) clearTimeout(checkTimer);
+}
+/**
+ * Check the study as edited, before it is saved (sources.ts → studyChecks): what every agent reads
+ * of it, and whether human.json fits it. Shortly after the last edit; quietly, as the save says
+ * what is wrong. The saved study's checks come with the workspace.
+ */
+function checkStudySoon() {
+  if (checkTimer) clearTimeout(checkTimer);
+  checkAsked = JSON.stringify(study);
+  checkTimer = setTimeout(async () => {
+    if (!ws || !study) return;
+    const key = JSON.stringify(study);
+    checkAsked = key;
+    if (key === JSON.stringify(ws.study)) {
+      liveChecks = null;
+      renderSoon();
+      return;
+    }
+    const id = ws.id;
+    try {
+      const r = await api<StudyChecks>("workspace/study-check", { id, study });
+      if (ws?.id === id) {
+        liveChecks = { ...r, for: key };
+        renderSoon();
+      }
+    } catch {
+      // Not now (server busy or gone): the next edit or the save checks again.
+    }
+  }, 400);
+}
+/** The checks for the study as it is on the page: of the edit if checked, else as saved (until the check of the edit is back). */
+function currentChecks(): StudyChecks {
+  if (!ws || !study) return { text: [], human: [] };
+  const key = JSON.stringify(study);
+  if (key === JSON.stringify(ws.study)) return ws.studyChecks ?? { text: [], human: [] };
+  // Changed elsewhere too (a draft used, a study.json loaded): checked once per version of the study.
+  if (liveChecks?.for !== key && checkAsked !== key) checkStudySoon();
+  return liveChecks ?? ws.studyChecks ?? { text: [], human: [] };
+}
 /** Save the study and configurations, and a brief taken from Understand study. Returns where the brief was written. */
 async function saveStudy(): Promise<string | null> {
   checkSavable();
-  await api("workspace/save", { id: ws!.id, study, agents });
+  const r = await api<{ briefNotes?: string[] }>("workspace/save", { id: ws!.id, study, agents });
   saved = JSON.stringify({ study, agents });
+  forgetStudyEdits();
+  if (r.briefNotes?.length) briefNotes = r.briefNotes;
   let wrote: string | null = null;
   if (briefDraft !== null) {
     wrote = (await api<{ path: string }>("workspace/brief-save", { id: ws!.id, text: briefDraft })).path;
     briefDraft = null;
+    briefNotes = [];
   }
   await refreshWorkspace();
   return wrote;
@@ -2796,8 +3002,7 @@ document.addEventListener("change", (e) => {
         study.design = v as Study["design"];
         break;
       case "timing":
-        study.predictionTiming = v as Study["predictionTiming"];
-        if (v === "before-experience") agents.forEach((a) => delete a.inputs);
+        if (!changeTiming(v as Study["predictionTiming"])) el.value = study.predictionTiming;
         break;
       case "engine":
         study.runtime.engine = v as Study["runtime"]["engine"];
@@ -2809,19 +3014,24 @@ document.addEventListener("change", (e) => {
       case "device":
         study.runtime.deviceProfile = v;
         break;
+      // A refused value is said, and the field shows the value kept.
       case "condition": {
         const c = study.conditions.find((x) => x.id === el.dataset.id);
         if (c && v.trim()) c.label = v.trim();
+        else if (c) toast(`A design needs a label: ${c.id} keeps "${c.label}".`, true);
         break;
       }
       case "outcome-label":
         if (o && v.trim()) o.label = v.trim();
+        else if (o) toast(`A measure needs a label: ${o.id} keeps "${o.label}".`, true);
         break;
       case "outcome-unit":
         if (o && v.trim()) o.unit = v.trim();
+        else if (o) toast(`A measure needs a unit (for example "seconds" or "1–7 rating"): ${o.label} keeps "${o.unit}".`, true);
         break;
       case "outcome-weight":
         if (o && Number(v) > 0) o.weight = Number(v);
+        else if (o) toast(`A weight must be above 0: ${o.label} keeps ${o.weight}. To leave a measure out, remove it, or take it out of a configuration's targets.`, true);
         break;
       case "outcome-domain":
         if (o && (v === "objective" || v === "subjective")) o.domain = v;
@@ -2829,9 +3039,25 @@ document.addEventListener("change", (e) => {
       case "outcome-scale":
         if (o && ["continuous", "proportion", "ordinal", "rank", "count"].includes(v)) {
           o.scale = v as typeof o.scale;
-          // A ranking's range is always 1 to the number of designs; counts are averaged arithmetically.
-          if (o.scale === "rank") delete o.range;
-          if (o.scale === "count") o.aggregation = "arithmetic";
+          // A ranking's range is always 1 to the number of designs: its own range waits aside and
+          // comes back with another scale it fits, until the study is saved.
+          if (o.scale === "rank" && o.range) {
+            rangeStash.set(o.id, o.range);
+            delete o.range;
+            toast(`${o.label} is a ranking now: its range is 1 to the number of designs (${study.conditions.length}). Its range ${rangeStash.get(o.id)!.join("–")} comes back if you choose another scale before saving.`);
+          } else if (o.scale !== "rank" && !o.range && rangeStash.has(o.id)) {
+            const r = rangeStash.get(o.id)!;
+            if ((o.scale !== "proportion" || (r[0] >= 0 && r[1] <= 1)) && (o.scale !== "count" || r[0] >= 0)) {
+              o.range = r;
+              rangeStash.delete(o.id);
+              toast(`${o.label} has its range ${r.join("–")} again.`);
+            }
+          }
+          // Counts are averaged arithmetically.
+          if (o.scale === "count" && o.aggregation !== "arithmetic") {
+            o.aggregation = "arithmetic";
+            toast(`${o.label} is a count, so its mean is arithmetic now.`);
+          }
         }
         break;
       case "outcome-range": {
@@ -2848,8 +3074,10 @@ document.addEventListener("change", (e) => {
         break;
       case "family-weight":
         if (Number(v) > 0) study.analysis.familyWeights[el.dataset.id!] = Number(v);
+        else toast(`A family weight must be above 0: family ${el.dataset.id} keeps ${study.analysis.familyWeights[el.dataset.id!]}.`, true);
         break;
     }
+    checkStudySoon();
     renderSoon();
     return;
   }
