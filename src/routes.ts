@@ -50,7 +50,7 @@ import {
 } from "./workspace.js";
 import { campaignSummaries, deleteCampaign, forgetSummaries, recordFreezeApproval, sameDesignKey, sessionAttempts, writeLabel } from "./history.js";
 import { installStarter } from "./starters.js";
-import { evidenceOverview, knowledgeDraft, leakCheck, participantKnowledgeOverview, saveKnowledge, sourceText, studyChecks } from "./sources.js";
+import { evidenceOverview, knowledgeChecks, knowledgeDraft, leakCheck, participantKnowledgeOverview, saveKnowledge, sourceText, studyChecks } from "./sources.js";
 
 type Json = (value: unknown, status?: number) => void;
 /**
@@ -273,7 +273,7 @@ export async function handleGet(path: string, url: URL, res: ServerResponse, jso
         comparisons: ws.comparisons,
         manifest: ws.manifest,
         hasHuman: existsSync(join(ws.dir, "human.json")),
-        approval: await approvalState(join(ws.dir, "study.json"), ws.study, (!ws.problem && ws.agents) || undefined).catch(() => ({ approved: false, current: false, approval: null })),
+        approval: await approvalState(join(ws.dir, "study.json"), ws.study, (!ws.problem && ws.agents) || undefined).catch(() => ({ approved: false, current: false, approval: null, changed: [] as string[] })),
         // Fairness of what the agents get (fairness.ts): shown on Study & variables and Freeze & campaigns.
         warnings: (() => {
           try {
@@ -304,6 +304,9 @@ export async function handleGet(path: string, url: URL, res: ServerResponse, jso
         // What every agent reads of the study (outcome-blind check, judging labels) and whether
         // human.json fits it: counts and kinds only, never a value (sources.ts → studyChecks).
         studyChecks: await studyChecks(id, ws.study).catch(() => ({ text: [] as string[], human: [] as string[] })),
+        // The same for the knowledge the saved configurations get (brief, general knowledge, participant
+        // background), for the Freeze page; Evidence & knowledge shows each source's own check.
+        knowledgeChecks: ws.agents && !ws.problem ? await knowledgeChecks(id, ws.agents).catch(() => [] as string[]) : [],
         // Per configuration: what it names that the study lacks, so the page can offer to remove it.
         problems: ws.problems,
         // Required capabilities the app or a runtime does not declare (Start refuses those configurations).
@@ -470,7 +473,7 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
         return true;
       }
       // Whether the saved study and configurations were approved as they are frozen now (recorded beside the campaign).
-      const approval = await approvalState(join(ws.dir, "study.json"), ws.study, ws.agents ?? undefined).catch(() => ({ approved: false, current: false, approval: null }));
+      const approval = await approvalState(join(ws.dir, "study.json"), ws.study, ws.agents ?? undefined).catch(() => ({ approved: false, current: false, approval: null, changed: [] as string[] }));
       await saveCampaign(id, campaign);
       // What the sources hold now, beside the campaign: the executor refuses sessions whose source changed since.
       await saveSourceFingerprints(id, campaign);

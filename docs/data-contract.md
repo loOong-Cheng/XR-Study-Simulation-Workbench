@@ -1,6 +1,6 @@
 # Data exchange
 
-The authoritative, strict contracts are `src/core/types.ts` and `validation.ts`. `npm run build` also generates declarations in `dist/core/`. Study, plan, human and result files use `schemaVersion: "1.0"`. Campaign files have their own versions: `xr-campaign/1` (`campaign.json`), `xr-campaign-suite/1` (suites) and `xr-campaign-scores/1` (`scorecard.json`); the review approval uses `xr-study-approval/1` and a runs zip's manifest `xr-study-runs/1`. `agents.json` and `comparisons.json` are plain lists without a version.
+The authoritative, strict contracts are `src/core/types.ts` and `validation.ts`. `npm run build` also generates declarations in `dist/core/`. Study, plan, human and result files use `schemaVersion: "1.0"`. Campaign files have their own versions: `xr-campaign/1` (`campaign.json`), `xr-campaign-suite/1` (suites) and `xr-campaign-scores/1` (`scorecard.json`); the review approval uses `xr-study-approval/1` (with an optional `sources`, sha256 per file the configurations get) and a runs zip's manifest `xr-study-runs/1`. `agents.json` and `comparisons.json` are plain lists without a version.
 
 ## Study and agent proposals
 

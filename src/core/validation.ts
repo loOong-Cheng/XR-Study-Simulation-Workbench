@@ -665,7 +665,7 @@ export function validateAgents(
     requireThat(
       !a.tools.includes("xr-interact") ||
         a.observation === s.runtime.observation,
-      "Keep the observation mode fixed within a comparison plan. Use another frozen plan to compare mono and stereo.",
+      `${a.label} (${a.id}) sees the app as "${a.observation}", but the study's Agent observation is "${s.runtime.observation}": every app configuration of a plan sees the app the same way (compare mono and stereo in separate frozen plans). Choose the Agent observation on Study & variables, which sets every app configuration, or set "observation" of ${a.id} in agents.json to "${s.runtime.observation}".`,
     );
     requireThat(
       Number.isInteger(a.maxToolCalls) &&

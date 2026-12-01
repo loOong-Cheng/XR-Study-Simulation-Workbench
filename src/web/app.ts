@@ -12,7 +12,7 @@ interface Attempt { attempt: number; status: string; error: string | null; toolC
 interface WorkspaceView {
   id: string; study: Study; agents: AgentProtocol[]; agentsSaved: boolean; comparisons: Comparison[];
   manifest: { title?: string; suite?: string; description?: string; app?: unknown; sources?: Record<string, string> };
-  hasHuman: boolean; approval: { approved: boolean; current: boolean; approval: { approvedAt: string; note: string } | null };
+  hasHuman: boolean; approval: { approved: boolean; current: boolean; approval: { approvedAt: string; note: string } | null; changed?: string[] };
   gets: Record<string, string[]>; runtimes: Record<string, string>; missingSources: Record<string, string[]>; sourceFiles?: Record<string, boolean>; campaigns: CampaignInfo[];
   /** The saved study and configurations disagree: what to fix (the study still opens). */
   problem: string | null;
@@ -26,6 +26,8 @@ interface WorkspaceView {
   capabilityWarnings?: string[];
   /** The saved study's checks: what every agent reads of it (outcome-blind), and whether human.json fits it (no values). */
   studyChecks?: StudyChecks;
+  /** The outcome-blind checks of the knowledge the saved configurations get (brief, knowledge, participant background). */
+  knowledgeChecks?: string[];
 }
 interface StudyChecks { text: string[]; human: string[] }
 interface ConfigProblem { configId: string; label: string; unknownSources: string[]; unknownOutcomes: string[]; unknownCases: string[]; message: string | null }
@@ -66,6 +68,8 @@ let timingStash: Record<string, string[]> | null = null;
 let rangeStash = new Map<string, [number, number]>();
 /** Measures removed since the last save, with their place and what configurations had of them, to restore before saving. */
 let removedOutcomes: { outcome: Outcome; index: number; familyWeight: number | undefined; targets: string[]; inputs: string[] }[] = [];
+/** Configurations removed since the last save, with their place, to restore before saving. */
+let removedConfigs: { agent: AgentProtocol; index: number }[] = [];
 /** Where the study brief went out of date at the last save (labels changed, measures removed). */
 let briefNotes: string[] = [];
 let settings: Settings | null = null;
@@ -84,7 +88,7 @@ type LeakCheck = { participantIds: number; humanMeanMatches: number; checkedAgai
 interface ParticipantItem { id: string; label: string; kind: string; description: string; fields: string[]; phases?: string[] | null; warnings?: string[]; path: string | null; exists: boolean; sha256: string | null; participants: number; problems: string[]; columns: { name: string; missing: string[] }[]; population: string | null; individual: { participantId: string; text: string } | null; notes: string; configs: string[] }
 let participantKnowledge: ParticipantItem[] = [];
 /** A new or replacement source, drafted on the server (by the assistant for documents) and reviewed here. */
-interface KnowledgeDraft { kind: "general" | "participant"; via: "assistant" | "table" | "raw"; sourceId: string; label: string; description: string; path: string; text: string; columns: { name: string; missing: string[] }[] | null; problems: string[]; check: LeakCheck | null; notes: string; replaces?: string }
+interface KnowledgeDraft { kind: "general" | "participant"; via: "assistant" | "table" | "raw"; sourceId: string; label: string; description: string; path: string; text: string; columns: { name: string; missing: string[] }[] | null; problems: string[]; check: LeakCheck | null; notes: string; replaces?: string; results?: { column: string; why: string }[] }
 let knowledgeDraft: KnowledgeDraft | null = null;
 /** Which knowledge card is being edited, and how. */
 let knowledgeEdit: { id: string; mode: "rename" | "text" | "fields"; text?: string } | null = null;
@@ -859,8 +863,12 @@ function templates() {
 const WEBXR_PROFILE = "webxr-desktop-browser-1280x720";
 /** The server's warnings without its device warning, which the website shows as its own notice. */
 const fairnessList = () => (ws?.warnings ?? []).filter((w) => !w.startsWith("The study's device is"));
+/** The fairness warnings about configurations beside each other (Agent configurations): not the research question's or the device's. */
+const setupList = () => fairnessList().filter((w) => !w.startsWith("The research question"));
 /** Fairness warnings and the outcome-blind check of what every agent reads of the saved study, each once (Freeze page). */
-const freezeChecks = () => [...new Set([...fairnessList(), ...(ws?.studyChecks?.text ?? [])])];
+const freezeChecks = () => [...new Set([...fairnessList(), ...(ws?.studyChecks?.text ?? []), ...(ws?.knowledgeChecks ?? [])])];
+/** The outcome-blind check of a knowledge source's name (agents get it as the title of what they read). */
+const nameChecks = (sourceId: string) => (ws?.studyChecks?.text ?? []).filter((t) => t.includes(`knowledge "${sourceId}"`)).map((t) => `<div class="notice">${esc(t)}</div>`).join("");
 function usesWebxr() {
   return !!study && agents.some((a) => a.tools.includes("xr-interact") && (a.runtime ?? ws?.runtimes[a.id]) === "webxr");
 }
@@ -902,7 +910,7 @@ function generalSection() {
       const editing = knowledgeEdit?.id === e.id && knowledgeEdit.mode === "text";
       return `<div class="card"><div class="card-heading"><div><h3>${esc(e.label)}</h3><p class="caption">${esc(e.description)}</p></div><span class="tag">general</span></div>
         <p class="caption">${e.exists ? `${esc(e.path)} · ${(e.bytes / 1024).toFixed(1)} KB · sha256 ${esc(e.sha256!.slice(0, 16))}… · <a href="/api/workspace/source?id=${encodeURIComponent(ws!.id)}&source=${encodeURIComponent(e.id)}" target="_blank" rel="noopener">open full text</a>` : `<span class="warn">${e.problem && e.path ? `Not usable: this source ${esc(e.problem)}` : `No file on this machine${e.path ? ` (${esc(e.path)} is missing)` : ""}`}.</span>`} · ${usedText(e.id)}</p>
-        ${knowledgeActions(e.id, "general")}${renameForm(e.id, e.label, e.description)}
+        ${knowledgeActions(e.id, "general")}${renameForm(e.id, e.label, e.description)}${nameChecks(e.id)}
         ${editing ? `<label class="field">Text (Markdown)<textarea id="k-text" rows="18">${esc(knowledgeEdit!.text ?? "")}</textarea></label><div class="actions">${btn(`k-text-save:${e.id}`, "Save text", evidenceNext() === `k-text-save:${e.id}`)}${btn("k-cancel", "Cancel")}</div>` : `${check}${predicted}${e.exists ? `<pre class="preview">${esc(e.preview)}${e.truncated ? "\n…" : ""}</pre>` : ""}`}</div>`;
     })
     .join("");
@@ -935,7 +943,7 @@ function participantSection() {
           : `<p class="caption">Movement recordings were measured during the study, so their values are not shown while planning. Individual configurations get each person's own rows${k.phases?.length ? ` of the ${k.phases.length === 1 ? "phase" : "phases"} ${esc(k.phases.join(", "))} only` : ""}: the ID column and ${esc(k.fields.join(", "))} only (other columns never reach the agent); population configurations get none. To deliver only some phases (for example practice), set <code>"phases": ["practice"]</code> on the source in study.json.</p>`;
       const standIns = (k.warnings ?? []).map((w) => `<div class="notice">${esc(w)}</div>`).join("");
       return `<div class="card"><div class="card-heading"><div><h3>${esc(k.label)}</h3><p class="caption">${esc(k.description)}</p></div><span class="tag">${esc(k.kind === "demographics" ? "background" : "movement")}</span></div><p class="caption">${k.path ? esc(k.path) : "not mapped"}${k.sha256 ? ` · sha256 ${esc(k.sha256.slice(0, 16))}…` : ""} · ${usedText(k.id)}</p>
-        ${k.kind === "demographics" ? knowledgeActions(k.id, "participant") : `<div class="actions">${btn(`k-rename:${k.id}`, "Rename")}${btn(`k-delete:${k.id}`, "Delete")}</div>`}${renameForm(k.id, k.label, k.description)}${fieldsForm}${status}${standIns}${k.notes ? `<p class="caption">${esc(k.notes)}</p>` : ""}${shown}</div>`;
+        ${k.kind === "demographics" ? knowledgeActions(k.id, "participant") : `<div class="actions">${btn(`k-rename:${k.id}`, "Rename")}${btn(`k-delete:${k.id}`, "Delete")}</div>`}${renameForm(k.id, k.label, k.description)}${fieldsForm}${status}${nameChecks(k.id)}${standIns}${k.notes ? `<p class="caption">${esc(k.notes)}</p>` : ""}${shown}</div>`;
     })
     .join("");
   return `<h2 class="group-title">Participant-specific knowledge</h2><p class="group-caption">What is known about each participant apart from the measured results, for example background. Like general knowledge, both population configurations (a summary of the cohort) and individual configurations (the person's own entry) can use it. It must exist for every participant: no missing person and no empty field.</p>
@@ -953,10 +961,16 @@ function addKnowledgeCard() {
   const body =
     d.kind === "general"
       ? `<label class="field">Text (Markdown; edit as needed)<textarea id="kd-text" rows="16">${esc(d.text)}</textarea></label>${check}${predictionNotice(d.check)}`
-      : `${d.problems.length ? `<div class="notice">Cannot be added yet: this file ${esc(d.problems.join("; "))}. Participant-specific knowledge needs exactly one complete entry per participant.</div>` : ""}<p class="caption">Fields agents may see. A field that is empty for anyone cannot be chosen.</p><div class="config-picks">${(d.columns ?? [])
+      : `${d.problems.length ? `<div class="notice">Cannot be added yet: this file ${esc(d.problems.join("; "))}. Participant-specific knowledge needs exactly one complete entry per participant.</div>` : ""}${
+          d.results?.length
+            ? `<div class="notice"><strong>Outcome-blind check: ${d.results.length === 1 ? "a column looks" : `${d.results.length} columns look`} like the study's results</strong>, so ${d.results.length === 1 ? "it is" : "they are"} not ticked:<ul class="notes">${d.results.map((r) => `<li>${esc(r.column)}: ${esc(r.why)}</li>`).join("")}</ul>Results are never participant knowledge: every configuration that gets a field reads it as background (population configurations as cohort means). Which values match is not shown.</div>`
+            : ""
+        }<p class="caption">Fields agents may see. A field that is empty for anyone cannot be chosen.</p><div class="config-picks">${(d.columns ?? [])
           .map((c) =>
             c.missing.length
               ? `<label class="check disabled"><input type="checkbox" disabled> ${esc(c.name)} <small class="warn">(empty for ${esc(c.missing.slice(0, 5).join(", "))}${c.missing.length > 5 ? " …" : ""})</small></label>`
+              : d.results?.some((r) => r.column === c.name)
+              ? `<label class="check"><input type="checkbox" data-kdfield="${esc(c.name)}"> ${esc(c.name)} <small class="warn">(looks like results)</small></label>`
               : `<label class="check"><input type="checkbox" data-kdfield="${esc(c.name)}" checked> ${esc(c.name)}</label>`,
           )
           .join("")}</div>`;
@@ -1202,7 +1216,14 @@ function renderConfigs() {
     heading("2 · PLANNER", "Configure the agents.", "Each card is one agent configuration: what it gets, at which level it predicts, with which model and runtime, how often, and which measures it predicts or receives.") +
     `<div class="card"><div class="actions">${btn("apply-default-model", `Use default model for all (${esc(settings?.forecasting.model)})`)}<select id="template" aria-label="Template">${templates()
       .map((t) => `<option value="${t.id}" ${t.missing ? "disabled" : ""}>${t.id}${t.missing ? ` (needs ${t.missing})` : ""}</option>`)
-      .join("")}</select>${btn("add-config", "Add from template")}${btn("add-custom", "Add custom configuration")}</div><p class="caption">A template adds a ready-made configuration. A custom one starts from the brief only; choose below what it gets, for example a second evidence source. <strong>Duplicate</strong> copies a configuration so you can change one thing, such as which evidence it reads.</p></div>${capabilityNotice()}
+      .join("")}</select>${btn("add-config", "Add from template")}${btn("add-custom", "Add custom configuration")}</div><p class="caption">A template adds a ready-made configuration. A custom one starts from the brief only; choose below what it gets, for example a second evidence source. <strong>Duplicate</strong> copies a configuration so you can change one thing, such as which evidence it reads.</p></div>${capabilityNotice()}${
+      removedConfigs.length
+        ? `<div class="notice">Removed, not saved yet: ${removedConfigs.map((r) => `${esc(r.agent.label)} ${btn(`restore-config:${r.agent.id}`, "Restore", false, `aria-label="Restore ${esc(r.agent.label)}"`)}`).join(" ")}</div>`
+        : ""
+    }${
+      // What the saved configurations get, beside each other (fairness.ts): duplicates, comparisons that change more than one thing, a missing brief.
+      setupList().length ? `<div class="notice"><strong>What the configurations get, beside each other${unsaved() ? " (as last saved)" : ""}:</strong><ul class="notes">${setupList().map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>` : ""
+    }
     <div class="config-list">${agents
       .map((a) => {
         const r = rt(runtimeOf(a));
@@ -1225,7 +1246,7 @@ function renderConfigs() {
               : `<label class="check"><input type="checkbox" data-src="${esc(a.id)}|${esc(src.id)}" ${a.sourceIds.includes(src.id) ? "checked" : ""}> ${esc(src.label)} <small>(${esc(src.kind)}${src.fields?.length ? `: ${esc(src.fields.join(", "))}` : ""})</small></label>`,
           )
           .join("")}${study!.cases.length ? `<label class="check"><input type="checkbox" data-app="${esc(a.id)}" ${a.tools.includes("xr-interact") ? "checked" : ""}> the running app <small>(${esc(study!.runtime.observation)} screenshots, does the tasks)</small></label>` : ""}</div>${ws!.missingSources?.[a.id]?.length ? `<p class="caption warn">Cannot run as an agent yet: ${esc(ws!.missingSources[a.id].join(", "))} is missing or incomplete (see Evidence &amp; knowledge).</p>` : ""}${a.inputs?.length ? `<p class="caption">Also measured ${a.inputs.map(outcomeName).map(esc).join(", ")} from the human data (you do not see the values).</p>` : ""}
-        <details data-key="tools-${esc(a.id)}"><summary data-key="tools-${esc(a.id)}">Advanced: tool-call limit</summary><label class="field">Tool-call limit (safety cap; the forecast is not counted)<input type="number" min="0" data-cfg="${esc(a.id)}" data-field="maxToolCalls" value="${a.maxToolCalls}"></label>${budgetNote(a)}</details>
+        <details data-key="tools-${esc(a.id)}"><summary data-key="tools-${esc(a.id)}">Advanced: tool-call limit${callShort(a) ? ` <span class="warn">(${a.maxToolCalls}: below the ${minCalls(a)} calls this configuration needs at least)</span>` : ""}</summary><label class="field">Tool-call limit (safety cap; the forecast is not counted)<input type="number" min="0" data-cfg="${esc(a.id)}" data-field="maxToolCalls" value="${a.maxToolCalls}"></label>${budgetNote(a)}</details>
         ${r && !r.available && a.tools.includes("xr-interact") ? `<div class="notice">${esc(r.message)}</div>` : ""}
         <details data-key="targets-${esc(a.id)}"><summary data-key="targets-${esc(a.id)}">Predicts ${tg.length} of ${study!.outcomes.length} measures${a.inputs?.length ? ` · ${a.inputs.length} given as input` : ""}</summary><div class="table-scroll"><table><thead><tr><th>Measure</th><th>Predict</th><th>Give as measured input</th></tr></thead><tbody>${study!.outcomes
           .map(
@@ -1235,7 +1256,7 @@ function renderConfigs() {
           .join("")}</tbody></table></div></details></article>`;
       })
       .join("")}</div>
-    <div class="card"><h2>Approve</h2><p class="caption">${ws.approval.current ? `Approved ${new Date(ws.approval.approval!.approvedAt).toLocaleString()}.` : ws.approval.approved ? "Changed since approval." : "Not approved yet."} Approval records exactly the saved study and configurations.</p><label class="field">Note (optional)<input id="approve-note" placeholder="e.g. checked measures against the analysis plan"></label><div class="actions">${btn("save", unsaved() ? "Save configurations" : "Saved", !block && unsaved())}${btn("approve", "Approve study and configurations", !block && !unsaved() && !ws.approval.current)}${btn("goto:freeze", "Freeze →", !block && !unsaved() && ws.approval.current)}</div>${
+    <div class="card"><h2>Approve</h2><p class="caption">${ws.approval.current ? `Approved ${new Date(ws.approval.approval!.approvedAt).toLocaleString()}.` : ws.approval.approved ? `Changed since approval${ws.approval.changed?.length ? `: ${esc(ws.approval.changed.join(", "))}` : ""}.` : "Not approved yet."} Approval records exactly the saved study, configurations and the files they get (study brief, knowledge, participant tables).</p><label class="field">Note (optional)<input id="approve-note" placeholder="e.g. checked measures against the analysis plan"></label><div class="actions">${btn("save", unsaved() ? "Save configurations" : "Saved", !block && unsaved())}${btn("approve", "Approve study and configurations", !block && !unsaved() && !ws.approval.current)}${btn("goto:freeze", "Freeze →", !block && !unsaved() && ws.approval.current)}</div>${
       block
         ? `<p class="caption warn">Saving, approving and freezing wait: ${esc(block)}</p>`
         : ws.problem && !unsaved()
@@ -1319,6 +1340,8 @@ const callsForTokens = (budget: number) => {
   while (tokensForCalls(calls + 1) <= budget && calls < 100_000) calls++;
   return tokensForCalls(0) <= budget ? calls : 0;
 };
+/** A tool-call limit below the fewest calls that can complete the protocol: every session would stop at it. */
+const callShort = (a: AgentProtocol) => a.maxToolCalls < minCalls(a);
 /** Fewest tool calls of a configuration (same rule as budgetNote and minToolCalls). */
 function minCalls(a: AgentProtocol) {
   const st = study!;
@@ -1423,6 +1446,10 @@ function renderFreeze() {
         ? `<div class="notice">The study's device is "${esc(study!.runtime.deviceProfile)}", but the WebXR runtime reports <code>${WEBXR_PROFILE}</code>. App sessions would be listed as protocol deviations. Set the device on the Study page (one click) before freezing.</div>`
         : ""
     }${capabilityNotice()}${
+      agents.some(callShort)
+        ? `<div class="notice">The tool-call limit is below the fewest calls the protocol needs for ${esc(agents.filter(callShort).map((a) => `${a.label} (${a.maxToolCalls}, needs at least ${minCalls(a)})`).join(", "))}: every session would stop at the limit before its tasks are done. Raise it on Agent configurations → Advanced: tool-call limit.</div>`
+        : ""
+    }${
       tokenShort().length
         ? `<div class="notice">The token budget is likely too small for the fewest tool calls of ${esc(tokenShort().map((a) => `${a.label} (about ${callsForTokens(a.maxTokens!)} calls allowed, at least ${minCalls(a)} needed)`).join(", "))}. You can freeze; see Agent configurations → Token budget.</div>`
         : ""
@@ -2332,9 +2359,24 @@ async function action(name: string) {
       toast(`Copied as ${copy.id}. Change what it gets or its model, then save.`);
       break;
     }
-    case "remove-config":
-      agents = agents.filter((a) => a.id !== arg);
+    case "remove-config": {
+      const a = agents.find((x) => x.id === arg);
+      if (!a) break;
+      const compared = comparisons.filter((c) => c.candidate === arg || c.baseline === arg).length;
+      if (!confirm(`Remove the configuration "${a.label}"?${compared ? `\n\n${compared} saved comparison(s) name it; the analyzer leaves them out for campaigns without it.` : ""}\n\nFrozen campaigns keep it. Until you save, "Restore" on this page brings it back.`)) break;
+      removedConfigs.push({ agent: a, index: agents.indexOf(a) });
+      agents = agents.filter((x) => x !== a);
+      toast(`Removed ${a.label}. Save to keep it, or Restore it before saving.`);
       break;
+    }
+    case "restore-config": {
+      const r = removedConfigs.find((x) => x.agent.id === arg);
+      if (!r || agents.some((x) => x.id === arg)) break;
+      agents.splice(Math.min(r.index, agents.length), 0, r.agent);
+      removedConfigs = removedConfigs.filter((x) => x !== r);
+      toast(`${r.agent.label} is back.`);
+      break;
+    }
     case "fix-config": {
       // Remove what the study does not have (sources, measures, tasks); the rest of the configuration stays.
       const a = agents.find((x) => x.id === arg);
@@ -2604,7 +2646,7 @@ async function action(name: string) {
     case "k-delete": {
       const src = study!.sources.find((x) => x.id === arg)!;
       const users = usedBy(arg);
-      if (!confirm(`Delete ${src.label} from this study's knowledge?${users.length ? `\n\n${users.length} configuration(s) get it and will no longer: ${users.map((a) => a.label).join(", ")}.` : ""}\n\nThe file stays in the study folder${ws!.manifest.sources?.[arg] ? ` (${ws!.manifest.sources[arg]})` : ""}; frozen campaigns keep what they froze.`)) break;
+      if (!confirm(`Delete ${src.label} from this study's knowledge?${users.length ? `\n\n${users.length} configuration(s) get it and will no longer: ${users.map((a) => a.label).join(", ")}. Their names stay as they are: rename any that name it, and check the comparisons they are in (a configuration left with what another gets is that one under a second name).` : ""}\n\nThe file stays in the study folder${ws!.manifest.sources?.[arg] ? ` (${ws!.manifest.sources[arg]})` : ""}; frozen campaigns keep what they froze.`)) break;
       for (const a of users) setAccess(a, a.sourceIds.filter((x) => x !== arg), a.tools.includes("xr-interact"));
       study!.sources = study!.sources.filter((x) => x.id !== arg);
       await saveKnowledge(undefined, [arg]);
@@ -2773,6 +2815,7 @@ function forgetStudyEdits() {
   timingStash = null;
   rangeStash = new Map();
   removedOutcomes = [];
+  removedConfigs = [];
   liveChecks = null;
   checkAsked = "";
   if (checkTimer) clearTimeout(checkTimer);
@@ -3112,9 +3155,21 @@ document.addEventListener("change", (e) => {
   if (el.dataset.cfg) {
     const a = agents.find((x) => x.id === el.dataset.cfg)!;
     const f = el.dataset.field!;
-    if (f === "label") a.label = el.value;
+    if (f === "label") {
+      // A configuration is known by its name in the executor, the analyzer and figures.
+      const name = el.value.trim();
+      if (!name) toast(`A configuration needs a name: ${a.id} keeps "${a.label}".`, true);
+      else {
+        a.label = name;
+        const twin = agents.find((x) => x !== a && x.label.trim().toLowerCase() === name.toLowerCase());
+        if (twin) toast(`${twin.id} is called "${twin.label}" too: give one of them another name before saving.`, true);
+      }
+    }
     else if (f === "level") {
       a.level = el.value as AgentProtocol["level"];
+      // A name that says the other level no longer fits.
+      const other = a.level === "population" ? /\b(individual|per participant|each participant|knows the participant)\b/i : /\b(population|cohort)\b/i;
+      if (other.test(a.label)) toast(`${a.label} is now ${a.level === "population" ? "a population" : "an individual"} configuration, but its name says otherwise: rename it.`);
       // Movement recordings are per participant: a population configuration cannot get them.
       const movement = a.sourceIds.filter((id) => study!.sources.find((x) => x.id === id)?.kind === "trajectory");
       if (a.level === "population" && movement.length) {
@@ -3131,7 +3186,15 @@ document.addEventListener("change", (e) => {
         a.runtime = el.value;
       }
     }
-    else if (f === "maxToolCalls") a.maxToolCalls = Number(el.value);
+    else if (f === "maxToolCalls") {
+      // Empty is not "no limit" here (the token budget's empty is): the limit keeps its number.
+      const n = Number(el.value);
+      if (el.value.trim() === "" || !Number.isFinite(n) || n < 0) toast(`The tool-call limit needs a number of calls (0 for none): ${a.label} keeps ${a.maxToolCalls}.`, true);
+      else {
+        a.maxToolCalls = Math.round(n);
+        if (callShort(a)) toast(`${a.label} needs at least ${minCalls(a)} tool calls to finish its tasks; with ${a.maxToolCalls}, every session would stop at the limit.`, true);
+      }
+    }
     else if (f === "maxTokens") el.value ? (a.maxTokens = Math.round(Number(el.value))) : delete a.maxTokens;
     else if (f === "provider" || f === "model" || f === "reasoning") a.model = { ...a.model, [f]: el.value };
     renderSoon();

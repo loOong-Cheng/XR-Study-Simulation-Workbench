@@ -563,6 +563,13 @@ export async function saveWorkspace(
   if (update.agents) {
     agents = validateAgents(study, update.agents);
     checkNewConfigurations(study, agents);
+    // Names tell configurations apart in the executor, the analyzer and figures (frozen campaigns keep theirs).
+    const unnamed = agents.filter((a) => !a.label.trim()).map((a) => a.id);
+    requireThat(!unnamed.length, `Every configuration needs a name: ${unnamed.join(", ")} ${unnamed.length === 1 ? "has" : "have"} none. Name ${unnamed.length === 1 ? "it" : "them"} on Agent configurations.`);
+    const byName = new Map<string, string[]>();
+    for (const a of agents) byName.set(a.label.trim().toLowerCase(), [...(byName.get(a.label.trim().toLowerCase()) ?? []), a.id]);
+    const twice = [...byName.values()].filter((ids) => ids.length > 1);
+    requireThat(!twice.length, `Two configurations cannot share a name: ${twice.map((ids) => `${ids.join(" and ")} are both called "${agents!.find((a) => a.id === ids[0])!.label.trim()}"`).join("; ")}. Rename one on Agent configurations.`);
   } else if (savedAgents)
     try {
       agents = validateAgents(study, savedAgents);
