@@ -21,7 +21,7 @@ A synthetic within-subjects study of four VR keyboards (raycast QWERTY, drum-lik
 | `starter/` | The starter campaign: this suite frozen at 1 run per participant (`starter.json` lists its sessions), installed into `campaigns/` the first time the study opens without a campaign; rebuilt with `npm run starters` ([testing with the example suites](../../docs/testing-with-example-suites.md)) |
 | `webxr/` | **Suite 7-w**: this study with a WebXR app of the four keyboards, a study of its own (see the end of this page) |
 
-To regenerate the data: `python3 data/generate_synthetic.py && python3 data/convert_to_human.py`. Both are seeded and write UTF-8 with LF line endings, so rerunning them reproduces the committed files byte for byte.
+To regenerate the data: `python3 data/generate_synthetic.py && python3 data/convert_to_human.py`. Both are seeded and write UTF-8 with LF line endings, so rerunning them reproduces the committed raw files byte for byte. human.json too on the same kind of system; elsewhere its geometric means may differ in the last digits, because exp and log of macOS, Linux and Windows differ there.
 
 About this dataset: apparatus, stimuli, what every data column means: [`data/README.md`](data/README.md).
 
