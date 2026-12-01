@@ -1,5 +1,5 @@
 {
-  "campaignId": "campaign-starter-aa8b1e65f05f",
+  "campaignId": "campaign-starter-f999e054ca4d",
   "recordedAt": "2026-01-01T00:00:00.000Z",
   "sources": {
     "brief": {
@@ -18,7 +18,7 @@
   "app": {
     "serve": "webxr-app",
     "query": "?feedback={condition}&task=codes&study=1&participant={participant}",
-    "sha256": "bed2c30d4670d11a53bd448fc7f11af3f8e35db147de8a206cc52e4ebe3b97a0",
+    "sha256": "f0cad7bba4b81611ea53b10173fadc7f5e83ac445723dfae71bb10fae97a23e4",
     "declared": "2721302c097b2c1a7c3648f6d8e1e4056158d6aea06c430427aa597cd4692c5e"
   }
 }

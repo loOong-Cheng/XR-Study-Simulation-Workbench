@@ -117,6 +117,8 @@ export interface JobState {
   endedAt: string | null;
   /** How long the attempt shown ran (a finished real or simulated session), in ms; null while it runs or when unknown. */
   durationMs?: number | null;
+  /** Receipts written for this session since the workbench opened the campaign: the website reads the attempts again when it changes. */
+  receiptsWritten?: number;
 }
 export interface ExecutorEvent {
   t: number;
@@ -149,6 +151,10 @@ export function closeExecutor(workspaceId: string, campaignId: string) {
     ex.closed = true;
     leaveScheduler(ex);
   }
+}
+/** The attempt a session of an open executor is running, else null (no executor is opened for this). */
+export function runningAttemptOf(workspaceId: string, campaignId: string, jobId: string) {
+  return registry.get(`${workspaceId}::${campaignId}`)?.runningAttempt(jobId) ?? null;
 }
 // A runs zip is not loaded into a campaign whose sessions run or wait to run (see loading.ts).
 setBusyCheck((workspaceId, campaignId) => {
@@ -923,6 +929,11 @@ export class Executor implements Schedulable {
     void schedule();
     return dropped;
   }
+  /** The attempt a running session is in (its folder exists), else null: it has no receipt yet, and is not stopped. */
+  runningAttempt(jobId: string): number | null {
+    const handle = this.handles.get(jobId);
+    return this.running.has(jobId) && handle && !handle.stopped && handle.attempt !== undefined ? handle.attempt : null;
+  }
   /** Sessions start through the workbench's one scheduler (scheduler.ts), across all campaigns. */
   private pump() {
     return schedule();
@@ -986,6 +997,9 @@ export class Executor implements Schedulable {
   private async appendReceipt(receipt: CampaignReceipt, attemptDir: string) {
     await appendLine(join(this.dir, "receipts.jsonl"), JSON.stringify(receipt) + "\n");
     activeAttempts.delete(attemptDir);
+    // The website reads an open session's attempts again when one gets its receipt (a stopped one gets it after its status).
+    const job = this.jobs.get(receipt.jobId);
+    if (job) this.update(receipt.jobId, { receiptsWritten: (job.receiptsWritten ?? 0) + 1 });
     for (const f of receiptsChanged)
       try {
         f(this.workspaceId, this.campaign.id);

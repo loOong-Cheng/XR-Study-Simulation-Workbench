@@ -40,7 +40,9 @@ if (QUALITY.toneMapping) {
 }
 renderer.xr.enabled = true;
 document.body.appendChild(renderer.domElement);
-document.body.appendChild(VRButton.createButton(renderer));
+// The Enter VR button only where the browser can enter VR (a headset). Elsewhere (a desktop browser, the
+// study runtime's Chrome) three.js would show "VR NOT SUPPORTED" over the bottom of the scene.
+navigator.xr?.isSessionSupported("immersive-vr").then((ok) => ok && document.body.appendChild(VRButton.createButton(renderer)), () => {});
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(quality === "low" ? 0x8a8f94 : 0x9fa7ad);

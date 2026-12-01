@@ -19,7 +19,7 @@ import type { AgentProtocol, AnalysisOptions, Comparison, Domain, Study } from "
 import { checkModelSettings, humanFitProblems, requireThat, validateStudy } from "./core/validation.js";
 import { understandStudy, explainResults } from "./assistant.js";
 import { briefOverview, saveBrief, staleBrief } from "./brief.js";
-import { closeExecutor, Executor, liveStatuses, receiptsChanged, type ExecutorEvent } from "./executor/runner.js";
+import { closeExecutor, Executor, liveStatuses, receiptsChanged, runningAttemptOf, type ExecutorEvent } from "./executor/runner.js";
 import { exportRunsReport, importRuns, runRecordPath } from "./executor/archive.js";
 import { LOADING, loadingInto } from "./executor/loading.js";
 import { capabilityWarnings, runtimeFor, runtimeStatus, webxrDeviceWarning } from "./executor/runtimes.js";
@@ -367,9 +367,11 @@ export async function handleGet(path: string, url: URL, res: ServerResponse, jso
       json({ brief: await briefOverview(id, ws.agents ?? []), general: await evidenceOverview(id, ws.agents ?? []), participants: await participantKnowledgeOverview(id, ws.agents ?? []) });
       return true;
     }
-    case "/api/executor/attempts":
-      json(await sessionAttempts(id, await readCampaign(id, campaignId), url.searchParams.get("job") ?? ""));
+    case "/api/executor/attempts": {
+      const job = url.searchParams.get("job") ?? "";
+      json(await sessionAttempts(id, await readCampaign(id, campaignId), job, runningAttemptOf(id, campaignId, job)));
       return true;
+    }
     case "/api/executor/state":
       json((await Executor.open(id, campaignId)).snapshot());
       return true;

@@ -31,7 +31,7 @@ interface StudyChecks { text: string[]; human: string[] }
 interface ConfigProblem { configId: string; label: string; unknownSources: string[]; unknownOutcomes: string[]; unknownCases: string[]; message: string | null }
 interface Settings { assistant: { kind: string; model: string }; forecasting: { provider: string; model: string; reasoning: string }; runtimes: Record<string, { command?: string; args?: string[]; instructions?: string; capabilities?: string[]; timeoutMinutes?: number; maxParallel?: number; note?: string }>; chromePath: string; claudePath?: string; concurrency: number; jobTimeoutMinutes: number }
 interface RuntimeStatus { id: string; label: string; available: boolean; builtIn: boolean; message: string; maxParallel?: number }
-interface JobState { jobId: string; agentId: string; label: string; level: string; participantId: string | null; repetition: number; runtime: string; status: string; attempts: number; simulated: boolean; noResult?: boolean; toolCalls: number; tokensIn: number | null; tokensOut: number | null; costUsd: number | null; costNote?: string | null; spent?: { usd: number; unknownAttempts: number; unknownTokens: number; unpricedAttempts?: number }; warning: string | null; lastTool: string | null; screenshot: string | null; error: string | null; startedAt?: string | null; endedAt?: string | null; durationMs?: number | null }
+interface JobState { jobId: string; agentId: string; label: string; level: string; participantId: string | null; repetition: number; runtime: string; status: string; attempts: number; simulated: boolean; noResult?: boolean; toolCalls: number; tokensIn: number | null; tokensOut: number | null; costUsd: number | null; costNote?: string | null; spent?: { usd: number; unknownAttempts: number; unknownTokens: number; unpricedAttempts?: number }; warning: string | null; lastTool: string | null; screenshot: string | null; error: string | null; startedAt?: string | null; endedAt?: string | null; durationMs?: number | null; receiptsWritten?: number }
 interface Snapshot { campaignId: string; mode: string; paused: boolean; running: number; queued: number; waiting?: string | null; counts: Record<string, number>; jobs: JobState[] }
 interface AnalysisView {
   campaignId: string; configs: { id: string; label: string; level: string; model: { model: string }; targets: string[] }[];
@@ -211,9 +211,14 @@ function nextStep(): string {
     text += ` Not in this campaign: ${esc(absent.map((a) => a.label).join(", "))} (freeze a new campaign to include them).`;
   return `<div class="next-step"><span class="tag">Next</span> ${text}</div>`;
 }
+/** Reads of the attempts list: only the latest one is shown (an earlier answer may arrive after it). */
+let attemptReads = 0;
 async function loadAttempts(jobId: string) {
   if (!ws || !campaignId) return;
-  attemptsOf = { jobId, ...(await api<{ attempts: Attempt[] }>(`executor/attempts?id=${encodeURIComponent(ws.id)}&campaign=${encodeURIComponent(campaignId)}&job=${encodeURIComponent(jobId)}`)) };
+  const n = ++attemptReads;
+  const got = await api<{ attempts: Attempt[] }>(`executor/attempts?id=${encodeURIComponent(ws.id)}&campaign=${encodeURIComponent(campaignId)}&job=${encodeURIComponent(jobId)}`);
+  if (n !== attemptReads || selectedJob !== jobId) return;
+  attemptsOf = { jobId, ...got };
   render();
 }
 /** The exact sessions that will start, per configuration, with a cost estimate from earlier real runs. */
@@ -647,9 +652,13 @@ function updateJob(jobId: string, changed: Partial<JobState>, whole: boolean) {
   if (i === undefined) return;
   const job = snapshot.jobs[i];
   const before = job.status;
+  const [attemptBefore, receiptsBefore] = [job.attempts, job.receiptsWritten];
   if (whole) snapshot.jobs[i] = changed as JobState;
   else Object.assign(job, changed);
-  const after = snapshot.jobs[i].status;
+  const now = snapshot.jobs[i];
+  const after = now.status;
+  // The open session's attempts list: read again when an attempt starts, ends or gets its receipt.
+  if (jobId === selectedJob && (before !== after || attemptBefore !== now.attempts || receiptsBefore !== now.receiptsWritten)) void loadAttempts(jobId).catch(() => undefined);
   if (before !== after) {
     snapshot.counts[before] = (snapshot.counts[before] ?? 1) - 1;
     if (!snapshot.counts[before]) delete snapshot.counts[before];
@@ -1615,16 +1624,35 @@ function tickClocks() {
   });
 }
 setInterval(tickClocks, 1000);
+/** Whether an attempt is the one the session is running now (the attempts list is read when it opens, so its counts are old). */
+const isLive = (x: Attempt, j: JobState) => j.status === "running" && x.attempt === j.attempts;
+/** The attempts as read, with the running one added when it started after the list was read. */
+function attemptsWithLive(list: Attempt[], j: JobState): Attempt[] {
+  if (j.status !== "running" || !j.attempts || list.some((x) => x.attempt === j.attempts)) return list;
+  return [...list, { attempt: j.attempts, status: "running", error: null, toolCalls: 0, tokensIn: null, tokensOut: null, costUsd: null, cost: null, simulated: j.simulated, durationMs: null, counts: false }];
+}
+/**
+ * One attempt: a finished one as recorded; the running one with the session's live counts and clock.
+ * What it used (tool calls, time, tokens, cost) is one stacked cell, so the table fits a narrow card.
+ */
+function attemptRow(x: Attempt, j: JobState) {
+  const live = isLive(x, j);
+  const [tin, tout, calls] = live ? [j.tokensIn, j.tokensOut, j.toolCalls] : [x.tokensIn, x.tokensOut, x.toolCalls];
+  const time = live ? timeCell(j) : x.durationMs != null ? fmtDuration(x.durationMs) : "";
+  const tokens = tin != null || tout != null ? `${fmtTokens(tin)} in / ${fmtTokens(tout)} out tokens${live ? " (live)" : ""}` : "";
+  const cost = (live ? j.simulated : x.simulated) ? "" : live ? '<span class="small">cost when it ends</span>' : x.cost ? `<span class="small">cost ${esc(x.cost)}</span>` : x.costUsd != null ? money(x.costUsd) : "";
+  const used = [[calls ? plural(calls, "tool call") : "", time].filter(Boolean).join(" · "), tokens, cost].filter(Boolean).join("<br>");
+  const result = live ? `running${j.simulated ? " · sim" : ""}` : `${esc(x.status)}${x.simulated ? " · sim" : ""}${x.error ? `<br><span class="small">${esc(x.error.slice(0, 160))}</span>` : ""}`;
+  return `<tr><td>a${x.attempt}${x.counts ? "<br><strong>counts</strong>" : ""}</td><td>${result}</td><td>${used}</td></tr>`;
+}
 /** One previewed session: status, live tokens, latest screenshot and messages; details when it is the only one. */
 function previewTile(j: JobState, single: boolean) {
   const lines = logs.get(j.jobId) ?? [];
   const shown = single ? lines : lines.slice(-4);
-  const attempts =
-    single && attemptsOf?.jobId === j.jobId && attemptsOf.attempts.length
-      ? `<table class="attempts"><thead><tr><th>Attempt</th><th>Result</th><th>Tools</th><th>Time</th><th>Tokens in / out</th><th>Cost</th></tr></thead><tbody>${attemptsOf.attempts
-          .map((x) => `<tr><td>a${x.attempt}${x.counts ? " <strong>counts</strong>" : ""}</td><td>${esc(x.status)}${x.simulated ? " · sim" : ""}${x.error ? `<br><span class="small">${esc(x.error.slice(0, 160))}</span>` : ""}</td><td>${x.toolCalls || ""}</td><td>${x.durationMs != null ? fmtDuration(x.durationMs) : ""}</td><td>${x.tokensIn != null || x.tokensOut != null ? `${fmtTokens(x.tokensIn)} / ${fmtTokens(x.tokensOut)}` : ""}</td><td>${x.cost ? `<span class="small">cost ${esc(x.cost)}</span>` : money(x.costUsd)}</td></tr>`)
-          .join("")}</tbody></table><p class="caption">The first completed attempt counts; the others are kept in the job folder. Tools: calls before the forecast (submitting it is not counted).</p>`
-      : "";
+  const list = single && attemptsOf?.jobId === j.jobId ? attemptsWithLive(attemptsOf.attempts, j) : [];
+  const attempts = list.length
+    ? `<div class="attempts-wrap"><table class="attempts"><thead><tr><th>Attempt</th><th>Result</th><th>Used</th></tr></thead><tbody>${list.map((x) => attemptRow(x, j)).join("")}</tbody></table></div><p class="caption">The first completed attempt counts; the others are kept in the job folder. Tool calls: before the forecast (submitting it is not counted).</p>`
+    : "";
   return `<div class="card preview-tile"><div class="card-heading"><div><h3>${esc(j.label)}</h3><p class="caption">${j.participantId ? esc(j.participantId) + " · " : ""}r${j.repetition} · ${esc(j.runtime)} · <span class="status ${j.status}">${j.status === "not-started" ? "not started" : j.status}${j.simulated ? " · sim" : ""}</span></p></div>${btn(`preview-close:${j.jobId}`, "×", false, 'aria-label="Close this preview"')}</div>
     <p class="caption">${j.toolCalls ? `${j.toolCalls} tool calls (the forecast not counted) · ` : ""}${j.simulated ? "simulated, no tokens" : j.tokensIn != null || j.tokensOut != null ? `tokens ${fmtTokens(j.tokensIn)} in / ${fmtTokens(j.tokensOut)} out${j.status === "running" ? " (live)" : ""}` : "no tokens yet"}${costCell(j) ? ` · ${costCell(j)}` : ""}${j.warning ? ` · <span class="warn">${esc(j.warning)}</span>` : ""}</p>
     ${attempts}${single && canRun(j) && !snapshot?.running ? `<div class="actions">${btn(`exec-one:${j.jobId}`, "Run this session only")}</div>` : ""}${j.screenshot ? `<img class="shot" alt="Latest screenshot the agent saw" src="/api/workspace/file?id=${encodeURIComponent(ws!.id)}&campaign=${encodeURIComponent(campaignId!)}&path=${encodeURIComponent(j.screenshot)}">` : ""}<div class="log">${shown.map((l) => `<p>${esc(l)}</p>`).join("") || '<p class="caption">Live messages appear here while the session runs.</p>'}</div></div>`;

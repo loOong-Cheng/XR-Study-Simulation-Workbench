@@ -481,9 +481,10 @@ export async function lineageRuns(id: string, campaign: Campaign): Promise<{ acc
 /**
  * Every attempt of one session, including stopped ones, and which one counts. Tool calls exclude
  * the forecast submission (as in the executor); a real attempt that ended before Claude Code
- * reported its cost shows its tokens and an unknown cost.
+ * reported its cost shows its tokens and an unknown cost. `running` is the attempt the executor is
+ * running now: it has no receipt yet, and is "running" with its counts so far, not stopped.
  */
-export async function sessionAttempts(id: string, campaign: Campaign, jobId: string) {
+export async function sessionAttempts(id: string, campaign: Campaign, jobId: string, running: number | null = null) {
   requireThat(campaign.jobs.some((j) => j.id === jobId), "Unknown session.");
   const dir = runDir(id, campaign.id);
   const receipts = (await readReceipts(id, [campaign.id])).filter((r) => r.jobId === jobId);
@@ -512,18 +513,20 @@ export async function sessionAttempts(id: string, campaign: Campaign, jobId: str
     const marker = await json<{ startedAt?: string }>(join(a, "attempt.json"));
     const streamEnd = existsSync(join(a, "stream.jsonl")) ? (await stat(join(a, "stream.jsonl"))).mtimeMs : NaN;
     const ranMs = typeof e?.inferenceWallTimeMs === "number" ? e.inferenceWallTimeMs : streamEnd - Date.parse(marker?.startedAt ?? "");
+    // Running now: no receipt yet because it has not ended, so neither stopped nor of unknown cost.
+    const now = !r && n === running;
     attempts.push({
       attempt: n,
-      status: !r || r.error === "Stopped by you." ? "stopped" : r.status === "completed" && result && unfinishedTasks(protocol, result).length ? "incomplete" : r.status,
-      error: r?.error ?? (r ? null : "Stopped before it finished; no result was recorded."),
+      status: now ? "running" : !r || r.error === "Stopped by you." ? "stopped" : r.status === "completed" && result && unfinishedTasks(protocol, result).length ? "incomplete" : r.status,
+      error: r?.error ?? (r || now ? null : "Stopped before it finished; no result was recorded."),
       toolCalls: calls,
       tokensIn,
       tokensOut,
       costUsd,
       // The manifest's own label (stopped, or a model without a price), else unknown for a real attempt with tokens.
-      cost: costUsd !== null ? null : manifest?.cost === COST_UNPRICED ? COST_UNPRICED : real && (tokensIn !== null || tokensOut !== null) ? COST_UNKNOWN : null,
+      cost: costUsd !== null || now ? null : manifest?.cost === COST_UNPRICED ? COST_UNPRICED : real && (tokensIn !== null || tokensOut !== null) ? COST_UNKNOWN : null,
       simulated: e?.synthetic ?? null,
-      durationMs: Number.isFinite(ranMs) && ranMs >= 0 ? Math.round(ranMs) : null,
+      durationMs: !now && Number.isFinite(ranMs) && ranMs >= 0 ? Math.round(ranMs) : null,
       counts: n === selected,
     });
   }

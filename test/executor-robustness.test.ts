@@ -184,14 +184,21 @@ test("Stop: running simulated sessions get a receipt, waiting ones are named; at
     ex.listeners.add((e) => e.type === "state" && e.text && texts.push(e.text));
     await ex.start("simulate");
     assert.ok(await until(() => ex.running.size === 8));
+    // A running attempt has no receipt yet: it is listed as running (no error, no cost yet), not as stopped.
+    const first = [...ex.running.keys()][0];
+    assert.ok(await until(() => ex.runningAttempt(first) === 1));
+    assert.deepEqual((await sessionAttempts(a.id, c, first, ex.runningAttempt(first))).attempts.map((x) => [x.attempt, x.status, x.error, x.cost, x.durationMs]), [[1, "running", null, null, null]]);
     const waiting = ex.queue.length;
     ex.stop();
+    assert.equal(ex.runningAttempt(first), null, "a stopped session runs no attempt");
     assert.equal(texts.at(-1), `Stopped. ${waiting} waiting sessions were not started; select them and Start them again to run them.`);
     const stopped = ids.filter((id) => ex.jobs.get(id)!.status === "stopped");
     assert.equal(stopped.length, 8);
     const dir = runDir(a.id, c.id);
     assert.ok(await until(async () => (await receiptsOf(dir)).length === 8), "every stopped session gets a receipt");
     assert.ok((await receiptsOf(dir)).every((r) => r.status === "failed" && r.error === STOPPED && r.attempt === 1));
+    // Each receipt is announced (the website then reads the session's attempts again: "Stopped by you.").
+    assert.ok(stopped.every((id) => ex.jobs.get(id)!.receiptsWritten === 1));
     // Run them again: a new folder each (a2), and the stopped attempt stays as it was.
     await ex.start("simulate", stopped);
     assert.ok(await until(() => stopped.every((id) => ex.jobs.get(id)!.status === "done")));

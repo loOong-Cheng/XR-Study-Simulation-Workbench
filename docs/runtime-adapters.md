@@ -120,6 +120,12 @@ Time runs as usual: an app that animates by time (`performance.now()`, a `THREE.
 
 Only the documented fields above, with object IDs replaced by neutral ones: from `getState` (`phase`, `trial`, `done`, `instruction`, `public`), `listObjects` (`id`, `x`, `y`, `onScreen`, `visible`, `public`) and the replies. Everything else an app returns (internal IDs, answers, materials, layouts, its clock) stays in the browser. The app's code itself is another matter: a configuration that reads the project folder can read the task logic. Give app configurations no project files, or keep the task order and answers in data the agent cannot read; see `docs/methodology.md` (audit).
 
+Screenshots show the whole page, so anything the app draws over the scene for a desktop browser reaches the agent too. three.js's `VRButton`, for example, says "VR NOT SUPPORTED" at the bottom centre in the runtime's Chrome, over whatever the scene shows there. The example apps add it only where the browser can enter VR, which a headset still does:
+
+```js
+navigator.xr?.isSessionSupported("immersive-vr").then((ok) => ok && document.body.appendChild(VRButton.createButton(renderer)), () => {});
+```
+
 ### Motor noise (optional)
 
 Without a model, clicks land where the agent asks. A study can declare endpoint scatter for `click` in `workspace.json` → `app.pointer`; it is a **modelling assumption the researcher chooses** (see `docs/methodology.md`), off by default:

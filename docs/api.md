@@ -25,7 +25,7 @@ The website at `http://127.0.0.1:<port>` (`XR_STUDY_PORT`, default 4317) uses th
 | `/api/runtimes` | `id` | each runtime: available, capabilities, message, and `maxParallel` for WebXR (its sessions at the same time on this computer) |
 | `/api/executor/state` | `id`, `campaign` | the executor's snapshot: mode, paused, counts, every session (status, tokens, cost, error, `startedAt`, `endedAt`, `durationMs`; status `incomplete` for a forecast accepted before every required task was finished; `costNote` when the cost is unknown because Claude Code has no price for the model) |
 | `/api/executor/events` | `id`, `campaign` | server-sent events: a snapshot, then `jobs` (session changes gathered for at most a quarter second, each entry `{jobId, …}` with only the fields that changed), `log` and `state` events (`state` carries the executor's state: mode, paused, running, queued, waiting, counts) |
-| `/api/executor/attempts` | `id`, `campaign`, `job` | every attempt of one session, with how long it ran (`durationMs`) |
+| `/api/executor/attempts` | `id`, `campaign`, `job` | every attempt of one session, with how long it ran (`durationMs`); the attempt running now has status `running` and its counts so far (no cost or duration until it ends) |
 | `/api/workspace/file` | `id`, `campaign`, `path` | a screenshot `jobs/<job>/a<n>/screenshots/<name>.jpg|png`; 404 otherwise |
 | `/api/runs/export` | `id`, `campaign` | the runs zip (*Save runs as zip*) |
 
