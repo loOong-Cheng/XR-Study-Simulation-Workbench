@@ -24,7 +24,7 @@ import { exportRunsReport, importRuns, runRecordPath } from "./executor/archive.
 import { LOADING, loadingInto } from "./executor/loading.js";
 import { capabilityWarnings, runtimeFor, runtimeStatus, webxrDeviceWarning } from "./executor/runtimes.js";
 import { approvalState, approve } from "./review.js";
-import { readSettings, writeSettings, type Settings } from "./settings.js";
+import { readSettings, settingsNotes, writeSettings, type Settings } from "./settings.js";
 import {
   listCampaigns,
   listWorkspaces,
@@ -107,10 +107,6 @@ async function analysis(id: string, campaignId: string, comparisons?: Comparison
   requireThat(human, "This study has no human reference (human.json) yet; the analyzer needs it.");
   const bundles = await readResults(id, campaign.suite.study!, chain.map((c) => c.id));
   requireThat(bundles.length, "No results yet. Run or simulate jobs in the executor, or load a runs zip.");
-  // comparisons.json belongs to the study; a campaign may freeze only some of its configurations.
-  const present = new Set(campaign.suite.conditions.map((c) => c.id));
-  const usable = comparisons?.filter((c) => present.has(c?.candidate) && present.has(c?.baseline));
-  const skipped = (comparisons ?? []).filter((c) => !usable?.includes(c));
   // Scores computed for other comparisons of the same campaign, receipts and human data are reused.
   const memoKey = `${id}|${campaign.digest}`;
   const humanStat = statSync(join(workspaceDir(id), "human.json"));
@@ -122,11 +118,8 @@ async function analysis(id: string, campaignId: string, comparisons?: Comparison
   scoreMemos.set(memoKey, scores);
   while (scoreMemos.size > SCORES_KEPT) scoreMemos.delete(scoreMemos.keys().next().value!);
   // Receipts name why a session failed (report exclusions and audits).
-  const result = analyzeCampaign(campaign, human!, bundles, usable, receipts, scores.memo, options);
-  if (skipped.length)
-    result.report.notes.push(
-      `Skipped ${skipped.length} saved comparison(s) whose configurations are not in this campaign: ${skipped.map((c) => `${c.candidate} − ${c.baseline} (${c.domain})`).join("; ")}. The Holm family covers the remaining ${usable!.length}.`,
-    );
+  // comparisons.json belongs to the study: analyzeCampaign leaves out (with a note) comparisons of configurations this campaign lacks.
+  const result = analyzeCampaign(campaign, human!, bundles, comparisons, receipts, scores.memo, options);
   analysisCache.delete(key);
   analysisCache.set(key, { id, chain: chain.map((c) => c.id), receipts: receipts.length, value: result });
   while (analysisCache.size > ANALYSES_KEPT) analysisCache.delete(analysisCache.keys().next().value!);
@@ -412,9 +405,12 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
   const id = text(body, "id", { optional: true, max: 300 });
   const campaignId = (key = "campaignId") => text(body, key, { max: 200 });
   switch (path) {
-    case "/api/settings":
-      json(await writeSettings(object(body, "settings") as unknown as Settings));
+    case "/api/settings": {
+      // The Settings page: a changed Chrome path or runtime command must start on this machine.
+      const saved = await writeSettings(object(body, "settings") as unknown as Settings, { checkPrograms: true });
+      json({ ...saved, notes: settingsNotes(saved) });
       return true;
+    }
     case "/api/workspace/create":
       json(await createStudy(text(body, "name", { optional: true, max: 200 })));
       return true;
@@ -593,9 +589,12 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
         receiptsComplete: true,
       });
       const reused = next.jobs.filter((j) => j.inheritedFrom).length;
-      // Simulated runs the continuation reuses (keepSimulated), and ones it runs again.
+      // Simulated runs the continuation reuses (keepSimulated), and ones it runs again because they
+      // were only simulated: not those of a configuration that runs again anyway (Rerun, a changed
+      // source or model), and none when simulated runs are kept.
       const simulatedNow = simulatedJobIds(next, bundles);
       const templateOf = new Map(previous.jobs.map((j) => [j.templateJobId, j.id]));
+      const anyway = new Set([...(next.continuation?.rerunConditions ?? []), ...Object.keys(next.continuation?.conditionModels ?? {})]);
       const simulated = Object.fromEntries(
         next.suite.conditions.map((c) => {
           const jobs = next.jobs.filter((j) => j.conditionId === c.id);
@@ -603,7 +602,7 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
             c.id,
             {
               reused: jobs.filter((j) => simulatedNow.has(j.id)).length,
-              runAgain: jobs.filter((j) => !j.inheritedFrom && simulatedBefore.has(templateOf.get(j.templateJobId) ?? "")).length,
+              runAgain: keepSimulated || anyway.has(c.id) ? 0 : jobs.filter((j) => !j.inheritedFrom && simulatedBefore.has(templateOf.get(j.templateJobId) ?? "")).length,
             },
           ];
         }),
@@ -620,6 +619,9 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
           sourceChanges: sourceNotes,
           continuation: next.continuation ?? null,
           sessions: { total: llm.length, new: llm.filter((j) => !j.inheritedFrom).length, reused: next.jobs.filter((j) => j.inheritedFrom).length },
+          // Configurations left out (with their sessions in the campaign continued from) and run again in full.
+          dropped: (next.continuation?.dropConditions ?? []).map((cid) => ({ id: cid, label: previous.suite.conditions.find((c) => c.id === cid)?.label ?? cid, sessions: previous.jobs.filter((j) => j.conditionId === cid && j.kind === "llm").length })),
+          rerun: (next.continuation?.rerunConditions ?? []).map((cid) => ({ id: cid, label: next.suite.conditions.find((c) => c.id === cid)?.label ?? cid })),
           conditions: next.suite.conditions.map((c) => {
             const jobs = next.jobs.filter((j) => j.conditionId === c.id);
             return { id: c.id, label: c.label, model: next.conditionModels?.[c.id] ?? next.model, sessions: jobs.length, reused: jobs.filter((j) => j.inheritedFrom).length };

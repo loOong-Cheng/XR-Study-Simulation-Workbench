@@ -47,6 +47,44 @@ function svg(width: number, height: number, body: string, title: string) {
   // An image with its title as name, for screen readers on the page and in saved files.
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${esc(title)}" font-family="Inter, -apple-system, 'Segoe UI', sans-serif"><title>${esc(title)}</title><rect width="100%" height="100%" fill="#fff"/><text x="16" y="24" font-size="15" font-weight="700" fill="#1f2a24">${esc(title)}</text>${body}</svg>`;
 }
+/**
+ * A name over lines of at most `width` characters, never cut: two configurations whose names start
+ * alike must still read differently in a saved figure. A word longer than a line is split.
+ */
+export function wrapWords(text: string, width: number): string[] {
+  const lines: string[] = [];
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    const pieces = [...word].length > width ? [...word].reduce<string[]>((out, ch, i) => (i % width ? ((out[out.length - 1] += ch), out) : [...out, ch]), []) : [word];
+    for (const p of pieces) {
+      if (lines.length && [...(lines[lines.length - 1] + " " + p)].length <= width) lines[lines.length - 1] += " " + p;
+      else lines.push(p);
+    }
+  }
+  return lines.length ? lines : [""];
+}
+/** A configuration's name over lines; a simulated one keeps "(simulated)" on its own last line. */
+export function labelLines(label: string, width: number): string[] {
+  const marked = label.endsWith(" (simulated)");
+  const lines = wrapWords(marked ? label.slice(0, -" (simulated)".length) : label, width);
+  return marked ? [...lines, "(simulated)"] : lines;
+}
+/** Lines of text from (x, y), `step` apart. */
+const textLines = (lines: string[], x: number, y: number, step: number, attrs: string) =>
+  lines.map((l, k) => `<text x="${x}" y="${y + k * step}"${attrs}>${esc(l)}</text>`).join("");
+/** Ticks of a log axis on round values (1, 2, 5, 10, …), not on round powers (3.98, 6.31). */
+export function logTicks(lo: number, hi: number): number[] {
+  for (const marks of [[1], [1, 3], [1, 2, 5], [1, 1.5, 2, 3, 5, 7]]) {
+    const out: number[] = [];
+    for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi)); e++)
+      for (const m of marks) {
+        const v = Number((m * 10 ** e).toPrecision(6));
+        if (v >= lo * (1 - 1e-9) && v <= hi * (1 + 1e-9)) out.push(v);
+      }
+    if (out.length >= 3) return out;
+  }
+  // A narrow range (less than a factor of about 1.5): round values of a plain axis.
+  return niceTicks(lo, hi, 4);
+}
 function niceTicks(lo: number, hi: number, count = 5): number[] {
   const span = hi - lo || 1;
   const step0 = span / count;
@@ -64,10 +102,10 @@ function kde(values: number[], lo: number, hi: number, points = 40): [number, nu
   const mean = values.reduce((s, v) => s + v, 0) / n;
   const sd = Math.sqrt(values.reduce((s, v) => s + (v - mean) ** 2, 0) / (n - 1)) || (hi - lo) / 20 || 1;
   const h = 1.06 * sd * n ** -0.2;
-  const minV = Math.min(...values) - h,
-    maxV = Math.max(...values) + h;
-  const a = Math.max(lo, minV),
-    b = Math.min(hi, maxV);
+  // Cut at the lowest and highest value, so a violin never reaches past a scale's ends (rank 3 of 3, 7 of a 1–7 rating).
+  const a = Math.max(lo, Math.min(...values)),
+    b = Math.min(hi, Math.max(...values));
+  if (!(b > a)) return [];
   return Array.from({ length: points }, (_, i) => {
     const x = a + ((b - a) * i) / (points - 1);
     const d = values.reduce((s, v) => s + Math.exp(-0.5 * ((x - v) / h) ** 2), 0) / (n * h * Math.sqrt(2 * Math.PI));
@@ -90,9 +128,7 @@ const project = (ax: Axis, v: number) => {
   return ax.bottom - t * (ax.bottom - ax.top);
 };
 function yAxis(ax: Axis, x: number, width: number, label: string, percent: boolean) {
-  const ticks = ax.log
-    ? niceTicks(Math.log10(ax.lo), Math.log10(ax.hi), 4).map((t) => 10 ** t)
-    : niceTicks(ax.lo, ax.hi, 5);
+  const ticks = ax.log ? logTicks(ax.lo, ax.hi) : niceTicks(ax.lo, ax.hi, 5);
   const lines = ticks
     .map((t) => {
       const y = project(ax, t);
@@ -149,8 +185,11 @@ export function agreementPlot(fig: { groups: Group[]; brackets: Bracket[]; chanc
     slot = Math.max(70, Math.min(130, 760 / Math.max(1, n))),
     width = left + slot * n + 30;
   const simulated = fig.groups.some((g) => g.simulated);
+  // Names wrap over as many lines as they need (about 6.3 px a character at 11 px), never cut.
+  const names = fig.groups.map((g) => labelLines(g.label, Math.max(10, Math.min(20, Math.floor(slot / 6.3)))));
+  const nameLines = Math.max(3, ...names.map((l) => l.length));
   const top = 50 + shown * 14 + 18,
-    height = top + 300 + 104 + (simulated ? SIM_LEGEND_HEIGHT : 0);
+    height = top + 300 + 104 + (nameLines - 3) * 13 + (simulated ? SIM_LEGEND_HEIGHT : 0);
   const ax: Axis = { lo: 0, hi: 1, log: false, top, bottom: top + 300 };
   let body = yAxis(ax, left, slot * n + 10, fig.yLabel, true);
   const cy = project(ax, fig.chance);
@@ -163,17 +202,10 @@ export function agreementPlot(fig: { groups: Group[]; brackets: Bracket[]; chanc
     body += distribution(g, cx, slot * 0.8, ax, color, true, violin);
     // No mean above a configuration without runs ("no data" is drawn in its place).
     if (g.stats.n) body += `<text x="${cx}" y="${top - 6}" font-size="11" text-anchor="middle" fill="${color}">${fmt(g.stats.mean * 100, 1)}${g.vsChance?.holm != null && g.vsChance.holm < 0.05 ? " †" : ""}</text>`;
-    // At most three lines; a simulated group's last line is always "(simulated)".
-    const marked = g.simulated && g.label.endsWith(" (simulated)");
-    const words = (marked ? g.label.slice(0, -" (simulated)".length) : g.label).split(" ");
-    let lines: string[] = [];
-    words.forEach((w) => (lines.length && (lines.at(-1)! + " " + w).length <= 16 ? (lines[lines.length - 1] += " " + w) : lines.push(w)));
-    if (marked) lines = [...(lines.length > 2 ? [lines[0], lines[1] + "…"] : lines), "(simulated)"];
-    body += lines
-      .slice(0, 3)
-      .map((l, k) => `<text x="${cx}" y="${ax.bottom + 18 + k * 13}" font-size="11" text-anchor="middle" fill="#1f2a24"${g.simulated ? ' font-style="italic"' : ""}>${esc(l)}</text>`)
-      .join("");
-    body += `<text x="${cx}" y="${ax.bottom + 18 + Math.min(3, lines.length) * 13}" font-size="10" text-anchor="middle" fill="#888">n=${g.stats.n}${g.units[0]?.startsWith("rep") ? " repetition(s)" : g.level === "individual" ? " people" : g.level === "population" ? " runs" : ""}</text>`;
+    // The whole name; a simulated group's last line is always "(simulated)".
+    const lines = names[i];
+    body += textLines(lines, cx, ax.bottom + 18, 13, ` font-size="11" text-anchor="middle" fill="#1f2a24"${g.simulated ? ' font-style="italic"' : ""}`);
+    body += `<text x="${cx}" y="${ax.bottom + 18 + lines.length * 13}" font-size="10" text-anchor="middle" fill="#888">n=${g.stats.n}${g.units[0]?.startsWith("rep") ? " repetition(s)" : g.level === "individual" ? " people" : g.level === "population" ? " runs" : ""}</text>`;
   });
   body += bracketLayer(fig.brackets, xs, top - 14);
   const shift = simulated ? SIM_LEGEND_HEIGHT : 0;
@@ -206,6 +238,9 @@ export function agentVsHumanPlot(
   const top = 64,
     ax: Axis = { lo, hi, log: fig.logScale, top, bottom: top + 290 };
   let body = yAxis(ax, left, width - left - 10, `${fig.outcome.label} (${fig.outcome.unit})`, false);
+  // Design names wrap within their group (about 7 px a character at 12 px bold).
+  const designNames = fig.designs.map((d) => wrapWords(d.label, Math.max(10, Math.floor((per * slot + gap - 6) / 7))));
+  const designExtra = (Math.max(1, ...designNames.map((l) => l.length)) - 1) * 14;
   fig.designs.forEach((d, di) => {
     const x0 = left + 10 + di * (per * slot + gap);
     d.groups.forEach((g, gi) => {
@@ -214,32 +249,29 @@ export function agentVsHumanPlot(
       const row = fig.discrepancies.find((r) => r.agentId === g.id && r.conditionId === d.conditionId);
       if (row?.stars) body += `<text x="${cx}" y="${top - 4}" font-size="15" font-weight="700" text-anchor="middle">${row.stars}${row.test ? `<title>${esc(row.test)}, Holm p = ${fmt(row.holm ?? NaN, 4)}</title>` : ""}</text>`;
     });
-    body += `<text x="${x0 + (per * slot) / 2}" y="${ax.bottom + 20}" font-size="12" font-weight="600" text-anchor="middle">${esc(d.label.length > 28 ? d.label.slice(0, 27) + "…" : d.label)}</text>`;
+    body += textLines(designNames[di], x0 + (per * slot) / 2, ax.bottom + 20, 14, ` font-size="12" font-weight="600" text-anchor="middle"`);
   });
   const legend = fig.designs[0]?.groups ?? [];
-  // Legend in rows that fit the figure; labels keep their "(simulated)" ending; simulated swatches are hollow and dashed.
+  // Legend in rows that fit the figure; whole names over lines; simulated swatches are hollow and dashed.
   const figureWidth = Math.max(width, 520);
   const step = 170;
   const perRow = Math.max(1, Math.floor((figureWidth - left - 10) / step));
-  const extra = (Math.ceil(legend.length / perRow) - 1) * 16;
-  body += legend
-    .map((g, i) => {
-      const x = left + (i % perRow) * step,
-        y = ax.bottom + 36 + Math.floor(i / perRow) * 16;
-      return `<rect x="${x}" y="${y}" width="10" height="10" ${g.simulated ? `fill="#fff" stroke="${colorFor(g.id, order)}"${SIM_DASH}` : `fill="${colorFor(g.id, order)}"`}/><text x="${x + 14}" y="${y + 9}" font-size="11"${g.simulated ? ' font-style="italic"' : ""}>${esc(legendLabel(g.label, 26))}</text>`;
-    })
-    .join("");
+  let rowY = ax.bottom + 36 + designExtra;
+  for (let r = 0; r < legend.length; r += perRow) {
+    const row = legend.slice(r, r + perRow).map((g) => ({ g, lines: labelLines(g.label, 25) }));
+    row.forEach(({ g, lines }, j) => {
+      const x = left + j * step;
+      body += `<rect x="${x}" y="${rowY}" width="10" height="10" ${g.simulated ? `fill="#fff" stroke="${colorFor(g.id, order)}"${SIM_DASH}` : `fill="${colorFor(g.id, order)}"`}/>`;
+      body += textLines(lines, x + 14, rowY + 9, 13, ` font-size="11"${g.simulated ? ' font-style="italic"' : ""}`);
+    });
+    rowY += Math.max(...row.map((e) => e.lines.length)) * 13 + 3;
+  }
+  // As before for one row of one-line names (16 px): everything below moves down by what the names add.
+  const extra = Math.max(0, rowY - (ax.bottom + 36) - 16);
   body += `<text x="${left}" y="${ax.bottom + 66 + extra}" font-size="10" fill="#666">Stars above a box: config differs from humans for that design (Wilcoxon signed-rank: paired by participant for</text><text x="${left}" y="${ax.bottom + 79 + extra}" font-size="10" fill="#666">individual configs, humans vs the mean forecast for population configs; Holm across the table).</text>`;
   const simulated = legend.some((g) => g.simulated);
   if (simulated) body += simLegend(left, ax.bottom + 93 + extra);
   return svg(figureWidth, ax.bottom + 89 + extra + (simulated ? SIM_LEGEND_HEIGHT : 0), body, title);
-}
-
-/** Shortens a label but keeps a "(simulated)" ending visible. */
-function legendLabel(label: string, max: number): string {
-  if (label.length <= max) return label;
-  const suffix = label.endsWith(" (simulated)") ? " (simulated)" : "";
-  return label.slice(0, Math.max(4, max - suffix.length - 1)) + "…" + suffix;
 }
 
 /** Correlation scatter of z-scored design means. */
@@ -257,12 +289,19 @@ export function correlationPlot(fig: { series: { id: string; label: string; simu
     const c = colorFor(s.id, order);
     body += s.points.map((p, i) => `<circle cx="${(px(p.human) + jitter(i) * 3).toFixed(1)}" cy="${project(ax, p.agent).toFixed(1)}" r="3.2" ${s.simulated ? `fill="#fff" stroke="${c}"${SIM_DASH.replace("4 3", "2 1.5")}` : `fill="${c}" fill-opacity="0.7"`}/>`).join("");
   });
-  body += fig.series
-    .map((s, i) => `<rect x="${left + size + 24}" y="${top + 6 + i * 34}" width="10" height="10" ${s.simulated ? `fill="#fff" stroke="${colorFor(s.id, order)}"${SIM_DASH}` : `fill="${colorFor(s.id, order)}"`}/><text x="${left + size + 40}" y="${top + 15 + i * 34}" font-size="12"${s.simulated ? ' font-style="italic"' : ""}>${esc(legendLabel(s.label, 30))}</text><text x="${left + size + 40}" y="${top + 29 + i * 34}" font-size="11" fill="#55635a">r = ${fmt(s.pearson ?? NaN)}, ρ = ${fmt(s.spearman ?? NaN)}, n = ${s.points.length}</text>`)
-    .join("");
+  // Legend: each whole name over lines (about 6.6 px a character at 12 px), then its correlations.
+  let y = top + 6;
+  for (const s of fig.series) {
+    const lines = labelLines(s.label, 36);
+    body += `<rect x="${left + size + 24}" y="${y}" width="10" height="10" ${s.simulated ? `fill="#fff" stroke="${colorFor(s.id, order)}"${SIM_DASH}` : `fill="${colorFor(s.id, order)}"`}/>`;
+    body += textLines(lines, left + size + 40, y + 9, 14, ` font-size="12"${s.simulated ? ' font-style="italic"' : ""}`);
+    body += `<text x="${left + size + 40}" y="${y + 9 + lines.length * 14}" font-size="11" fill="#55635a">r = ${fmt(s.pearson ?? NaN)}, ρ = ${fmt(s.spearman ?? NaN)}, n = ${s.points.length}</text>`;
+    y += lines.length * 14 + 20;
+  }
   const simulated = fig.series.some((s) => s.simulated);
-  if (simulated) body += simLegend(left, ax.bottom + 52);
-  return svg(left + size + 300, ax.bottom + 48 + (simulated ? SIM_LEGEND_HEIGHT : 0), body, title);
+  const bottom = Math.max(ax.bottom + 48, y + 4);
+  if (simulated) body += simLegend(left, bottom + 4);
+  return svg(left + size + 300, bottom + (simulated ? SIM_LEGEND_HEIGHT : 0), body, title);
 }
 
 /** Participant trajectories across individual configs + Spearman heatmap (as in the paper). */
@@ -293,13 +332,18 @@ export function trajectoryPlot(
   });
   const mean = fig.means.map((v, i) => (v == null ? null : [x(i), project(ax, v)])).filter((q): q is number[] => !!q);
   if (mean.length) body += `<path d="M${mean.map((q) => q.join(",")).join("L")}" fill="none" stroke="#111" stroke-width="3"/>` + mean.map((q) => `<path d="M${q[0]},${q[1] - 6}L${q[0] + 6},${q[1]}L${q[0]},${q[1] + 6}L${q[0] - 6},${q[1]}Z" fill="#111"/>`).join("");
-  fig.configs.forEach((c, i) => (body += `<text x="${x(i)}" y="${ax.bottom + 18}" font-size="11" text-anchor="middle"${c.simulated ? ' font-style="italic"' : ""}>${esc(legendLabel(c.label, 18))}</text>`));
-  body += `<text x="${left}" y="${ax.bottom + 40}" font-size="10" fill="#666">Each line is one participant (green: gained from the first to the second config, red: lost). Black: mean.</text>`;
+  // Whole names under their column, over lines that fit the space between columns (about 6.3 px a character at 11 px).
+  const columnNames = fig.configs.map((c) => labelLines(c.label, Math.max(10, Math.min(24, Math.floor((k > 1 ? (w - 40) / (k - 1) : w) / 6.3) - 1))));
+  const below = (Math.max(1, ...columnNames.map((l) => l.length)) - 1) * 13;
+  fig.configs.forEach((c, i) => (body += textLines(columnNames[i], x(i), ax.bottom + 18, 13, ` font-size="11" text-anchor="middle"${c.simulated ? ' font-style="italic"' : ""}`)));
+  body += `<text x="${left}" y="${ax.bottom + 40 + below}" font-size="10" fill="#666">Each line is one participant (green: gained from the first to the second config, red: lost). Black: mean.</text>`;
   const simulated = fig.configs.some((c) => c.simulated);
-  if (simulated) body += simLegend(left, ax.bottom + 54);
-  // heatmap
-  const hx = left + w + 140,
+  if (simulated) body += simLegend(left, ax.bottom + 54 + below);
+  // heatmap: rows as tall as their whole names need (about 5.6 px a character at 10 px, 12 px a line)
+  const hx = left + w + 170,
     cell = Math.min(54, 300 / Math.max(1, k));
+  const rowNames = fig.configs.map((c) => labelLines(c.label, 28));
+  const rowH = Math.max(cell, ...rowNames.map((l) => l.length * 12 + 6));
   const color = (r: number | null) => {
     if (r == null) return "#eee";
     const t = (r + 1) / 2;
@@ -308,14 +352,16 @@ export function trajectoryPlot(
   };
   fig.spearman.forEach((row, i) =>
     row.forEach((r, j) => {
-      body += `<rect x="${hx + j * cell}" y="${top + i * cell}" width="${cell}" height="${cell}" fill="${color(r)}"/><text x="${hx + j * cell + cell / 2}" y="${top + i * cell + cell / 2 + 4}" font-size="10" text-anchor="middle" fill="${r != null && Math.abs(r) > 0.6 ? "#fff" : "#222"}">${r == null ? "" : r.toFixed(2)}</text>`;
+      body += `<rect x="${hx + j * cell}" y="${top + i * rowH}" width="${cell}" height="${rowH}" fill="${color(r)}"/><text x="${hx + j * cell + cell / 2}" y="${top + i * rowH + rowH / 2 + 4}" font-size="10" text-anchor="middle" fill="${r != null && Math.abs(r) > 0.6 ? "#fff" : "#222"}">${r == null ? "" : r.toFixed(2)}</text>`;
     }),
   );
   fig.configs.forEach((c, i) => {
-    body += `<text x="${hx - 6}" y="${top + i * cell + cell / 2 + 4}" font-size="10" text-anchor="end"${c.simulated ? ' font-style="italic"' : ""}>${esc(legendLabel(c.label, 20))}</text>`;
+    const lines = rowNames[i];
+    body += textLines(lines, hx - 6, top + i * rowH + rowH / 2 + 4 - ((lines.length - 1) * 12) / 2, 12, ` font-size="10" text-anchor="end"${c.simulated ? ' font-style="italic"' : ""}`);
   });
-  body += `<text x="${hx}" y="${top - 10}" font-size="11">Spearman ρ between configs</text>`;
-  return svg(Math.max(hx + k * cell + 30, hx + 190), ax.bottom + 50 + (simulated ? SIM_LEGEND_HEIGHT : 0), body, title);
+  body += `<text x="${hx}" y="${top - 10}" font-size="11">Spearman ρ between configs (columns in row order)</text>`;
+  const bottom = Math.max(ax.bottom + 50 + below, top + k * rowH + 16);
+  return svg(Math.max(hx + k * cell + 30, hx + 310), bottom + (simulated ? SIM_LEGEND_HEIGHT : 0), body, title);
 }
 
 /** Download helpers. */
@@ -370,14 +416,22 @@ export function humanPlot(
   const ax: Axis = { lo, hi, log: fig.logScale, top, bottom: top + 290 };
   let body = yAxis(ax, left, slot * n + 10, `${fig.outcome.label} (${fig.outcome.unit})`, false);
   const xs = new Map<string, number>();
+  // Whole design names over lines (about 6.3 px a character at 11 px).
+  const names = fig.groups.map((g) => wrapWords(g.label, Math.max(10, Math.floor(slot / 6.3) - 1)));
+  const below = (Math.max(1, ...names.map((l) => l.length)) - 1) * 13;
   fig.groups.forEach((g, i) => {
     const cx = left + slot * (i + 0.5) + 5;
     xs.set(g.id, cx);
     const color = PALETTE[i % PALETTE.length];
     body += distribution(g, cx, slot * 0.7, ax, color, false, g.values.length >= 5);
-    body += `<text x="${cx}" y="${ax.bottom + 18}" font-size="11" text-anchor="middle" fill="#1f2a24">${esc(g.label.length > 24 ? g.label.slice(0, 23) + "…" : g.label)}</text><text x="${cx}" y="${ax.bottom + 32}" font-size="10" text-anchor="middle" fill="#888">n=${g.stats.n} people</text>`;
+    body += textLines(names[i], cx, ax.bottom + 18, 13, ` font-size="11" text-anchor="middle" fill="#1f2a24"`);
+    body += `<text x="${cx}" y="${ax.bottom + 32 + (names[i].length - 1) * 13}" font-size="10" text-anchor="middle" fill="#888">n=${g.stats.n} people</text>`;
   });
   body += bracketLayer(fig.brackets, xs, top - 14);
-  body += `<text x="${left}" y="${ax.bottom + 54}" font-size="10" fill="#666">${esc(fig.note.slice(0, 150))}</text><text x="${left}" y="${ax.bottom + 68}" font-size="10" fill="#666">Brackets: * p&lt;.05, ** p&lt;.01, *** p&lt;.001 (Holm). Box: quartiles; diamond: mean; dots: participants.</text>`;
-  return svg(Math.max(width, 480), ax.bottom + 80, body, title);
+  // The whole note, over lines that fit the figure (about 5.4 px a character at 10 px).
+  const figureWidth = Math.max(width, 480);
+  const note = wrapWords(fig.note, Math.max(60, Math.floor((figureWidth - left - 16) / 5.4)));
+  body += textLines(note, left, ax.bottom + 54 + below, 13, ` font-size="10" fill="#666"`);
+  body += `<text x="${left}" y="${ax.bottom + 54 + below + note.length * 13}" font-size="10" fill="#666">Brackets: * p&lt;.05, ** p&lt;.01, *** p&lt;.001 (Holm). Box: quartiles; diamond: mean; dots: participants.</text>`;
+  return svg(figureWidth, ax.bottom + 67 + below + note.length * 13, body, title);
 }

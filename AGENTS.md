@@ -144,7 +144,7 @@ Setup: `npm ci && npm run build`. Commands are `node dist/cli.js <command>`.
 
    Alternatively, the researcher can press **Understand study** in the website, which uses the configured assistant.
 3. **Draft agent configurations.**
-   1. Run `agents-draft study.json agents.json`.
+   1. Run `agents-draft study.json agents.json`. It drafts the templates the study folder can run (configurations that play a WebXR app only when workspace.json declares one; participant knowledge at individual level in a within-subjects study) and says what it left out.
    2. For each configuration, set:
       - `level` (`population` or `individual`);
       - `repetitions`: individual = runs per person; population = runs in total. Leave it out to use the default: *runs per participant* chosen at freeze (default 1), and participants × that for population configurations (at most 1,000). Set fewer population runs only when the researcher wants to save usage;

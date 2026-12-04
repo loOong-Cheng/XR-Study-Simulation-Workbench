@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { AgentProtocol, Study } from "../core/types.js";
-import { runtimeLimits, type Settings } from "../settings.js";
+import { isPathCommand, runtimeLimits, type Settings } from "../settings.js";
 import type { WorkspaceManifest } from "../workspace.js";
 
 export interface RuntimeStatus {
@@ -231,7 +231,10 @@ export function runtimeStatus(id: string, settings: Settings, manifest: Workspac
     };
   }
   const r = settings.runtimes[id];
-  const ok = !!r?.command?.trim();
+  const configured = !!r?.command?.trim();
+  // A command given as a path must exist (a program name is looked up when the session starts).
+  const gone = configured && isPathCommand(r!.command!.trim()) && !existsSync(r!.command!.trim());
+  const ok = configured && !gone;
   return {
     id,
     label: labels[id] ?? id,
@@ -242,6 +245,8 @@ export function runtimeStatus(id: string, settings: Settings, manifest: Workspac
     capabilities: r?.capabilities ?? [],
     message: ok
       ? `Configured: ${r!.command} ${(r!.args ?? []).join(" ")}${lackingNote(r?.capabilities ?? [], "its entry in Settings") ? `. Ready${lackingNote(r?.capabilities ?? [], "its entry in Settings")}` : ""}`
+      : gone
+      ? `The command ${r!.command} was not found on this machine. Fix it in Settings → Runtimes (${id} command).`
       : missing[id] ?? `${id} runtime is not configured.`,
   };
 }

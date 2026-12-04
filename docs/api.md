@@ -33,7 +33,7 @@ The website at `http://127.0.0.1:<port>` (`XR_STUDY_PORT`, default 4317) uses th
 
 | Route | Body | Does |
 | --- | --- | --- |
-| `/api/workspace/create` | `{name?}` | a new study under `private/studies/` |
+| `/api/workspace/create` | `{name?}` | a new study under `private/studies/`: the folder name keeps a–z, digits and dashes (accented letters as their base letter: Übung → ubung); `note` says the folder's name when it differs from the one typed |
 | `/api/workspace/save` | `{id, study?, agents?, comparisons?}` | saves study, configurations, comparisons (validated) and returns `{saved, briefNotes}`: where the study brief still uses a design or measure label that changed, or names a measure that was removed (the brief is not changed) |
 | `/api/workspace/study-check` | `{id, study}` | checks a study as edited, before it is saved, and returns `{text, human}` (`{text: [], human: [], problem}` when it is not valid yet). `text`: what every agent reads of the study (the title agents see, the research question, labels, units, descriptions): participant IDs and numbers equal to a human design mean, as counts; design labels that judge ("best"); stated results; words about agents in the research question. `human`: whether human.json fits the study (participants, designs, each measure's scale, mean and range), as kinds and counts, never a value. Writes nothing |
 | `/api/workspace/approve` | `{id, note?}` | records the researcher's approval of the saved study, configurations and the files they get (`sources`: sha256 per brief, knowledge and participant table; not project folders) |
@@ -43,7 +43,7 @@ The website at `http://127.0.0.1:<port>` (`XR_STUDY_PORT`, default 4317) uses th
 | `/api/workspace/knowledge-save` | `{id, study, agents, write?: [{sourceId, path, text}], unmap?: [sourceId]}` | saves reviewed knowledge files and their sources |
 | `/api/workspace/campaign-label` | `{id, campaignId, label?}` | names a campaign (`campaign-labels.json`) |
 | `/api/workspace/campaign-delete` | `{id, campaignId}` | moves a campaign and its runs to `deleted/`; refused while its sessions run |
-| `/api/workspace/continue` | `{id, campaignId, changes, preview?, keepSimulated?}` | a continuation from the receipts: finished sessions are reused, failed, stopped and never-started ones run again (simulated ones too unless `keepSimulated`). `preview: true` saves nothing and returns what would happen: `sessions` (`total`, `new`, `reused`), `conditions` (`id`, `label`, `model`, `sessions`, `reused`), `continuation`, `simulated` and `sourceChanges`; with `full: true` also the whole `campaign`. `changes`: `model`, `conditionModels`, `cloneConditions`, `addConditions`, `repetitions`, `dropConditions`, `rerunConditions`, `retryJobs`, `labels`, `note` ([model reruns](model-reruns.md)) |
+| `/api/workspace/continue` | `{id, campaignId, changes, preview?, keepSimulated?}` | a continuation from the receipts: finished sessions are reused, failed, stopped and never-started ones run again (simulated ones too unless `keepSimulated`). `preview: true` saves nothing and returns what would happen: `sessions` (`total`, `new`, `reused`), `conditions` (`id`, `label`, `model`, `sessions`, `reused`), `continuation`, `simulated` (`runAgain` counts sessions run again only because they were simulated: none when `keepSimulated`, none of a configuration that runs again anyway), `dropped` (`id`, `label`, `sessions` left in the campaign continued from), `rerun` (`id`, `label`) and `sourceChanges`; with `full: true` also the whole `campaign`. A model copy (`cloneConditions`) with the configuration's own model and effort is refused. `changes`: `model`, `conditionModels`, `cloneConditions`, `addConditions`, `repetitions`, `dropConditions`, `rerunConditions`, `retryJobs`, `labels`, `note` ([model reruns](model-reruns.md)) |
 | `/api/executor/start` | `{id, campaignId, mode?, jobIds?}` | queues sessions; `mode` `"simulate"` (default) or `"agent"`; without `jobIds`, every session not run yet |
 | `/api/executor/blockers` | `{id, campaignId, jobIds?}` | why sessions cannot run as agents (runtime, sources, Claude Code), per message with the configurations |
 | `/api/executor/estimate` | `{id, campaignId, jobIds}` | cost estimate from earlier sessions with the same model settings |
@@ -57,7 +57,7 @@ The website at `http://127.0.0.1:<port>` (`XR_STUDY_PORT`, default 4317) uses th
 | `/api/assistant/understand` | `{id?, name, base64, participantsCsv?}` | the assistant drafts a study and an outcome-blind brief from a document (uses the researcher's assistant) |
 | `/api/assistant/explain` | `{id, campaignId, comparisons?}` | the assistant explains an analysis in words |
 | `/api/propose` | `{study}` | configuration templates for a study |
-| `/api/settings` | `{settings}` | writes settings (validated) |
+| `/api/settings` | `{settings}` | writes settings (validated; a refusal names the field). A changed Chrome path or runtime command must exist on this machine (a path) or be found on PATH (a program name). Answers the saved settings and `notes`: capability names the workbench does not know (a study's required capability matches only the same name) |
 
 `comparisons` is a list of `{candidate, baseline, domain}` with `domain` `"objective"` or `"subjective"`, chosen at analysis.
 
