@@ -689,12 +689,38 @@ export async function readResults(id: string, study: Study, campaignIds: string[
  * A new study folder under private/studies with a valid placeholder study, until "Understand study"
  * drafts the real description. Validated before anything is created, so a failure leaves no folder.
  */
+/**
+ * The folder name for a typed study name: lower-case a–z, digits and single dashes. Accented
+ * letters keep their base letter (Übung → ubung, é → e, ß → ss); other characters (other scripts,
+ * spaces, "/") become a dash.
+ */
+export function studyFolderName(raw: string): string {
+  const latin = String(raw ?? "")
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .replace(/ß/g, "ss")
+    .replace(/[æÆ]/g, "ae")
+    .replace(/[œŒ]/g, "oe")
+    .replace(/[øØ]/g, "o")
+    .replace(/[łŁ]/g, "l")
+    .replace(/[đĐ]/g, "d")
+    .replace(/[þÞ]/g, "th");
+  return latin.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/, "");
+}
 export async function createStudy(rawName: string) {
-  const name = rawName.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
-  requireThat(name.length >= 2, "Give the study folder a name (letters, digits, dashes).");
+  const typed = String(rawName ?? "").trim();
+  const name = studyFolderName(typed);
+  // Said whenever the folder is not named as typed (apart from letter case and spaces as dashes).
+  const as = name !== typed.toLowerCase().replace(/\s+/g, "-") ? ` ("${typed}" becomes "${name}": folder names keep only a–z, digits and dashes)` : "";
+  requireThat(
+    name.length >= 2,
+    /\p{L}/u.test(typed)
+      ? `"${typed}" has no letters a folder name keeps (a–z, digits, dashes). Give the folder a name in Latin letters, for example my-study.`
+      : "Give the study folder a name (letters, digits, dashes).",
+  );
   requireThat(!windowsUnusableName(name), `"${name}" is a name Windows keeps for devices (CON, PRN, AUX, NUL, COM1–9, LPT1–9), so the study folder could not be opened there. Choose another name.`);
   const dir = join(repoRoot, "private", "studies", name);
-  requireThat(!existsSync(dir), "A study with this name already exists.");
+  requireThat(!existsSync(dir), `A study folder "${name}" already exists${as}. Choose another name.`);
   const placeholder: Study = {
     schemaVersion: "1.0",
     id: name,
@@ -722,5 +748,5 @@ export async function createStudy(rawName: string) {
   const valid = validateStudy(placeholder);
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "study.json"), JSON.stringify(valid, null, 2) + "\n");
-  return { id: `private/studies/${name}` };
+  return { id: `private/studies/${name}`, ...(as ? { note: `Created private/studies/${name}${as}.` } : {}) };
 }

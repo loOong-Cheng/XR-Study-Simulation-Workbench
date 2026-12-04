@@ -679,6 +679,14 @@ function deriveCampaign(
       `Clone ID ${clone?.id} is invalid or already used.`,
     );
     if (clone.model) validModel(clone.model, clone.id);
+    if (mode === "create" && clone.model) {
+      // A model arm with the configuration's own model would compare the model with itself.
+      const own = (ch.conditionModels && from.id in ch.conditionModels ? ch.conditionModels[from.id] : models[from.id]) ?? ch.model ?? previous.model;
+      requireThat(
+        modelDifferences(own, clone.model).length > 0,
+        `"${from.label}" already runs ${describeModel(own)}: a copy with the same model would compare the model with itself. For more runs, raise its runs; for fresh sessions of the same setup, rerun it. To add a model, give another model or effort.`,
+      );
+    }
     const copy = structuredClone(from);
     copy.id = clone.id;
     if (mode === "verify") copy.label = clone.label ?? legacyArmLabel(from.label, clone.model);

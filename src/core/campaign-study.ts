@@ -158,7 +158,11 @@ export function analyzeCampaign(
 ): CampaignAnalysis {
   const plan = campaignPlan(c);
   const merged = mergeCampaignResults(c, bundles);
+  // comparisons.json belongs to the study: a comparison of a configuration this campaign lacks is left out, with a note.
+  const inCampaign = comparisonsInCampaign(c, comparisons);
+  comparisons = inCampaign.usable;
   const report = analyzeVerifiedPlan(plan, human, merged.bundle, comparisons, memo, options);
+  if (inCampaign.note) report.notes.push(inCampaign.note);
   // Incomplete sessions (forecast accepted before every required task was finished): said in a
   // note, scored or left out as chosen.
   const incomplete = report.audits.filter((a) => a.unfinishedTasks?.length).length;
@@ -198,6 +202,29 @@ export function analyzeCampaign(
     report,
     scorecard: campaignScorecard(c, report, human),
   };
+}
+/**
+ * The comparisons whose two configurations are both in this campaign, and a note on the others.
+ * comparisons.json belongs to the study, while a campaign may freeze only some of its configurations
+ * and a continuation may drop one: such a comparison is left out of the analysis (and of its Holm
+ * family), not refused. The website and campaign-analyze share this rule.
+ */
+export function comparisonsInCampaign(c: Campaign, comparisons?: Comparison[]) {
+  if (!comparisons) return { usable: undefined, skipped: [] as { comparison: Comparison; missing: string[] }[], note: undefined as string | undefined };
+  const present = new Set(c.suite.conditions.map((x) => x.id));
+  const skipped = comparisons.flatMap((comparison) => {
+    const missing = [comparison?.candidate, comparison?.baseline].filter((id) => typeof id === "string" && !present.has(id));
+    return missing.length ? [{ comparison, missing }] : [];
+  });
+  const usable = comparisons.filter((x) => !skipped.some((k) => k.comparison === x));
+  const dropped = c.continuation?.dropConditions ?? [];
+  const why = (id: string) => (dropped.includes(id) ? `${id} was dropped by a continuation` : `${id} is not in this campaign`);
+  const note = skipped.length
+    ? `Left out ${skipped.length} saved comparison(s) whose configurations are not in this campaign: ${skipped
+        .map((k) => `${k.comparison.candidate} − ${k.comparison.baseline} (${k.comparison.domain}): ${k.missing.map(why).join(", ")}`)
+        .join("; ")}. The Holm family covers the remaining ${usable.length}.`
+    : undefined;
+  return { usable, skipped, note };
 }
 export function campaignScorecard(
   c: Campaign,

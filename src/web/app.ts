@@ -291,6 +291,8 @@ let contNote = "";
 let contPreview: any = null;
 /** Reuse finished simulated runs in a continuation (default: run those sessions again). */
 let contKeepSimulated = false;
+/** Configurations whose runs were typed below the campaign's when the preview was made (not applied: runs only grow). */
+let contPreviewFewer: { label: string; runs: number }[] = [];
 let contPreviewSim: { reused: number; runAgain: number; byCondition: Record<string, { reused: number; runAgain: number }> } | null = null;
 /** Configurations the continuation runs again because a source they read changed since the freeze. */
 let contPreviewSources: string[] = [];
@@ -304,6 +306,10 @@ let busy = false;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const esc = (x: unknown) => String(x ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const pct = (x: number | null | undefined) => (x == null ? "—" : (x * 100).toFixed(1) + "%");
+/** A p-value as every analysis table writes it: ".549", "< .001". */
+const pText = (x: number | null | undefined, none = "—") => (x == null ? none : x < 0.001 ? "< .001" : x.toFixed(3).replace(/^0/, ""));
+/** A difference of two agreement shares in percentage points, signed: "+4.2", "−3.0". */
+const ppText = (x: number) => `${x > 0 ? "+" : x < 0 ? "−" : ""}${Math.abs(x * 100).toFixed(1)}`;
 const btn = (action: string, label: string, primary = false, extra = "") => `<button class="button ${primary ? "primary" : ""}" data-action="${action}" ${extra}>${label}</button>`;
 // The page title can take the focus (after a page change), so a screen reader reads where you are.
 const heading = (eyebrow: string, title: string, lead: string) => `<div class="eyebrow">${eyebrow}</div><h1 id="page-title" tabindex="-1">${title}</h1><p class="lead">${lead}</p>`;
@@ -449,6 +455,7 @@ function showCampaign(id: string | null) {
   contBase = null;
   contPreview = null;
   contPreviewSim = null;
+  contPreviewFewer = [];
   contPreviewSources = [];
   connect();
 }
@@ -851,8 +858,9 @@ function templates() {
     { id: "text-only", missing: "" },
     { id: "reads-project", missing: !has("project") ? "a project source" : project },
     { id: "app-only", missing: !st.cases.length ? "tasks to play" : webxr && !ws?.manifest.app ? "a WebXR app declared in workspace.json (app)" : "" },
-    { id: "uses-app", missing: app },
+    { id: "uses-app", missing: !has("project") ? "a project source (without one, use app-only)" : app },
     { id: "reads-evidence", missing: !has("evidence") ? "an evidence source (Evidence & knowledge page)" : !ready("evidence") ? "the evidence file on this machine" : project },
+    { id: "knows-participant", missing: !personKinds.some(has) ? "participant-specific knowledge (Evidence & knowledge page)" : !personKinds.filter(has).every(ready) ? "complete participant-specific knowledge (Evidence & knowledge page)" : "" },
     { id: "uses-app-people", missing: app || (!personKinds.some(has) ? "participant-specific knowledge (Evidence & knowledge page)" : !personKinds.filter(has).every(ready) ? "complete participant-specific knowledge (Evidence & knowledge page)" : "") },
   ];
 }
@@ -1407,15 +1415,20 @@ function comparedCampaigns() {
 function campaignComparison() {
   const { before, after } = comparedCampaigns();
   const options = (selectedId: string) => ws!.campaigns.map((c) => `<option value="${esc(c.id)}" ${c.id === selectedId ? "selected" : ""}>${esc(campaignName(c))}</option>`).join("");
-  const kind = (k: string, n: number) => (k === "real" ? `${n} real run${n === 1 ? "" : "s"}` : k === "simulated" ? `<span class="warn">${n} simulated run${n === 1 ? "" : "s"}</span>` : k === "unknown" ? `${n} runs` : "no runs");
-  const side = (agreement: number | null, model: string | null, k: string, n: number) => `${pct(agreement)}<br><span class="small">${model ? `${esc(model)} · ` : ""}${kind(k, n)}</span>`;
+  // An individual configuration is scored on each person's primary forecast (first run): counted in people, not runs.
+  const kind = (k: string, n: number, people: boolean) => {
+    const what = people ? `${n === 1 ? "person" : "people"} (first run each)` : `run${n === 1 ? "" : "s"}`;
+    return k === "real" ? `${n} real ${what}` : k === "simulated" ? `<span class="warn">${n} simulated ${what}</span>` : k === "unknown" ? `${n} ${what}` : people ? "no people scored" : "no runs";
+  };
+  const individual = (campaign: string, id: string) => !!campaignOf(campaign)?.configs?.find((x) => x.id === id)?.individual;
+  const side = (agreement: number | null, model: string | null, k: string, n: number, people = false) => `${pct(agreement)}<br><span class="small">${model ? `${esc(model)} · ` : ""}${kind(k, n, people)}</span>`;
   const status: Record<string, string> = { added: "added", removed: "removed", "setup-changed": "setup changed", "real-vs-simulated": "real vs simulated: not compared" };
   const c = campaignCmp && campaignCmp.before === before && campaignCmp.after === after ? campaignCmp : null;
   const table = c
     ? `<div class="table-scroll"><table><thead><tr><th>Configuration</th><th>Domain</th><th>Before</th><th>After</th><th>Change</th><th>Note</th></tr></thead><tbody>${c.rows
         .map(
           (r) =>
-            `<tr><td>${esc(r.afterLabel ?? r.beforeLabel ?? r.conditionId)}</td><td>${esc(r.domain)}</td><td>${r.status === "added" ? "—" : side(r.before, r.beforeModel, r.beforeRunKind, r.beforeRuns)}</td><td>${r.status === "removed" ? "—" : side(r.after, r.afterModel, r.afterRunKind, r.afterRuns)}</td><td>${r.changePercentagePoints == null ? (status[r.status] ? `<span class="small">${esc(status[r.status])}</span>` : "—") : `${r.changePercentagePoints > 0 ? "+" : ""}${r.changePercentagePoints.toFixed(1)} pp`}</td><td class="wrap small">${esc(r.note ?? "")}</td></tr>`,
+            `<tr><td>${esc(r.afterLabel ?? r.beforeLabel ?? r.conditionId)}</td><td>${esc(r.domain)}</td><td>${r.status === "added" ? "—" : side(r.before, r.beforeModel, r.beforeRunKind, r.beforeRuns, individual(c.before, r.conditionId))}</td><td>${r.status === "removed" ? "—" : side(r.after, r.afterModel, r.afterRunKind, r.afterRuns, individual(c.after, r.conditionId))}</td><td>${r.changePercentagePoints == null ? (status[r.status] ? `<span class="small">${esc(status[r.status])}</span>` : "—") : `${r.changePercentagePoints > 0 ? "+" : ""}${r.changePercentagePoints.toFixed(1)} pp`}</td><td class="wrap small">${esc(r.note ?? "")}</td></tr>`,
         )
         .join("")}</tbody></table></div><ul class="notes">${c.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>`
     : "";
@@ -1877,7 +1890,7 @@ function humanPairsCard(a: AnalysisView) {
   if (!pairs.length) return "";
   const label = (id: string) => a.outcomes.find((o) => o.id === id)?.label ?? id;
   const fmt = (x: number) => (Math.abs(x) >= 100 ? x.toFixed(0) : x.toFixed(2));
-  const p = (x: number | null) => (x == null ? "—" : x < 0.001 ? "< .001" : x.toFixed(3).replace(/^0/, ""));
+  const p = (x: number | null) => pText(x);
   return `<div class="card"><h2>Human design differences (${domain})</h2><p class="caption">${esc(pairs[0].test)} for every pair of designs; Holm-adjusted within each measure. "Scored" marks the pairs agents are judged on.</p><div class="table-scroll"><table><thead><tr><th>Measure</th><th>Designs</th><th>Means</th><th>p (Holm)</th><th>Scored</th></tr></thead><tbody>${pairs
     .map((x) => `<tr><td>${esc(label(x.outcomeId))}</td><td>${esc(x.a)} vs ${esc(x.b)}</td><td>${fmt(x.meanA)} vs ${fmt(x.meanB)}</td><td>${p(x.pHolm)}${x.significant ? " *" : ""}</td><td>${x.used ? "yes" : '<span class="small">no</span>'}</td></tr>`)
     .join("")}</tbody></table></div></div>`;
@@ -1913,7 +1926,7 @@ function humanCard() {
   const options = study.outcomes.map((o) => `<option value="${esc(o.id)}" ${o.id === (humanOutcome || study!.outcomes[0].id) ? "selected" : ""}>${esc(o.label)} (${o.domain})</option>`).join("");
   const f = humanFig;
   const num = (x: number) => (Number.isFinite(x) ? (Math.abs(x) >= 100 ? x.toFixed(0) : x.toFixed(2)) : "—");
-  const pv = (x: number | null) => (x == null ? "not testable" : x < 0.001 ? "< .001" : x.toFixed(3).replace(/^0/, ""));
+  const pv = (x: number | null) => pText(x, "not testable");
   const label = (id: string) => study!.conditions.find((c) => c.id === id)?.label ?? id;
   const tables = f
     ? `<div class="table-scroll"><table><thead><tr><th>Design</th><th>n</th><th>${f.logScale ? "Geometric mean" : "Mean"} [95% CI]</th><th>Median</th>${f.logScale ? "" : "<th>SD</th>"}</tr></thead><tbody>${f.summary
@@ -1966,16 +1979,26 @@ function renderHumans() {
   const views = analyzerViews(a);
   const outcomeOptions = a.outcomes.map((o) => `<option value="${o.id}" ${o.id === outcomeId ? "selected" : ""}>${esc(o.label)}</option>`).join("");
   const usedPairs = ((showSignificantOnly && a.significantOnly ? a.significantOnly.humanPairs : a.humanPairs) ?? []).filter((p) => p.used && a.outcomes.find((o) => o.id === p.outcomeId)?.domain === domain).length;
+  // Runs per person of an individual configuration in this campaign (its highest repetition).
+  const campaignRuns = (id: string) => ws?.campaigns?.find((x) => x.id === campaignId)?.configs?.find((x) => x.id === id)?.runs ?? 1;
   const summaryRows = (showSignificantOnly && a.significantOnly ? a.significantOnly.summaries : a.summaries)
     .filter((s) => s.domain === domain)
     .map((s) => {
       const c = a.configs.find((x) => x.id === s.agentId);
       // Runs that could be scored, next to an agreement of "—": say why nothing was scored.
       const why = s.agreement == null && s.scoreable && !usedPairs ? `<br><span class="small">none scored: no ${a.design === "between-subjects" || showSignificantOnly ? "significant " : ""}design pair</span>` : "";
-      return `<tr><td>${esc(c?.label ?? s.agentId)}</td><td>${esc(s.level ?? c?.level)}</td><td>${esc(c?.model.model)}</td><td>${pct(s.agreement)}</td><td>${s.ci95 ? `${pct(s.ci95.low)} – ${pct(s.ci95.high)}` : "—"}</td><td>${s.scoreable} / ${s.assigned}${why}${s.incomplete ? `<br><span class="small warn">${s.incomplete} incomplete, ${leaveOutIncomplete ? "left out" : "scored"}</span>` : ""}${s.simulated ? `<br><span class="small">${s.real ? `${s.real} real + ${s.simulated} simulated; simulated left out` : `${s.simulated} simulated`}</span>` : ""}</td></tr>`;
+      // An individual configuration is scored on each person's primary forecast (their first run), not on every run.
+      const individual = (s.level ?? c?.level) === "individual";
+      const perPerson = individual ? campaignRuns(s.agentId) : 0;
+      const scored = individual
+        ? `${s.scoreable} / ${s.assigned} people${perPerson > 1 ? `<br><span class="small">primary forecast (first run) of each person; the other ${s.assigned * (perPerson - 1)} runs are compared in Compare agents</span>` : ""}`
+        : `${s.scoreable} / ${s.assigned}`;
+      return `<tr><td>${esc(c?.label ?? s.agentId)}</td><td>${esc(s.level ?? c?.level)}</td><td>${esc(c?.model.model)}</td><td>${pct(s.agreement)}</td><td>${s.ci95 ? `${pct(s.ci95.low)} – ${pct(s.ci95.high)}` : "—"}</td><td>${scored}${why}${s.incomplete ? `<br><span class="small warn">${s.incomplete} incomplete, ${leaveOutIncomplete ? "left out" : "scored"}</span>` : ""}${s.simulated ? `<br><span class="small">${s.real ? `${s.real} real + ${s.simulated} simulated; simulated left out` : `${s.simulated} simulated`}</span>` : ""}</td></tr>`;
     })
     .join("");
-  const name = (id: string) => a.configs.find((c) => c.id === id)?.label ?? id;
+  // A configuration this campaign lacks keeps its name from the study's configurations.
+  const name = (id: string) => a.configs.find((c) => c.id === id)?.label ?? ws?.agents?.find((x) => x.id === id)?.label ?? id;
+  const droppedHere = (id: string) => !!ws?.campaigns?.find((c) => c.id === campaignId)?.dropped?.includes(id);
   return (
     `<p class="caption">Select the configurations to compare. Brackets use rank tests with Holm correction: Mann–Whitney U between independent population runs, Wilcoxon signed-rank for participants paired across individual configurations.</p>` +
     (a.synthetic ? `<div class="notice">Synthetic study: no result is evidence about real people or agents.</div>` : "") +
@@ -1994,16 +2017,21 @@ function renderHumans() {
     ${
       figureData?.discrepancies
         ? `<div class="table-scroll"><table><thead><tr><th>Configuration</th><th>Design</th><th>Human</th><th>Agent</th><th>Discrepancy</th><th>Test</th><th>Holm p</th></tr></thead><tbody>${figureData.discrepancies
-            .map((r: any) => `<tr${r.simulated ? ' class="simulated-row"' : ""}><td>${esc(name(r.agentId))}${r.simulated ? ' <span class="small warn">(simulated)</span>' : ""}</td><td>${esc(study?.conditions.find((c) => c.id === r.conditionId)?.label ?? r.conditionId)}</td><td>${Number(r.humanCentre).toFixed(2)}</td><td>${Number(r.agentCentre).toFixed(2)}</td><td>${Number(r.discrepancy).toFixed(2)}</td><td class="small">${esc(r.test ?? "")}</td><td>${r.holm == null ? "—" : r.holm.toFixed(3)} ${r.stars}</td></tr>`)
+            .map((r: any) => `<tr${r.simulated ? ' class="simulated-row"' : ""}><td>${esc(name(r.agentId))}${r.simulated ? ' <span class="small warn">(simulated)</span>' : ""}</td><td>${esc(study?.conditions.find((c) => c.id === r.conditionId)?.label ?? r.conditionId)}</td><td>${Number(r.humanCentre).toFixed(2)}</td><td>${Number(r.agentCentre).toFixed(2)}</td><td>${Number(r.discrepancy).toFixed(2)}</td><td class="small">${esc(r.test ?? "")}</td><td>${pText(r.holm)} ${r.stars}</td></tr>`)
             .join("")}</tbody></table></div>`
         : ""
     }${explainText ? `<div class="notice neutral explain"><p class="explain-by">The assistant's explanation:</p>${markdownToHtml(explainText)}</div>` : ""}</div>
-    <div class="card"><h2>Scores (${domain})${showSignificantOnly ? " · significant human differences only" : ""}</h2><p class="caption">${pairRuleText(a)}</p>${a.significantOnly ? `<div class="actions">${btn("toggle-significant", showSignificantOnly ? "Show scores on all mean differences" : "Show scores on significant differences only")}</div>` : ""}${incompleteChoice(a)}<div class="table-scroll"><table><thead><tr><th>Configuration</th><th>Level</th><th>Model</th><th>Agreement</th><th>95% interval</th><th>Scoreable runs</th></tr></thead><tbody>${summaryRows}</tbody></table></div></div>
+    <div class="card"><h2>Scores (${domain})${showSignificantOnly ? " · significant human differences only" : ""}</h2><p class="caption">${pairRuleText(a)}</p>${a.significantOnly ? `<div class="actions">${btn("toggle-significant", showSignificantOnly ? "Show scores on all mean differences" : "Show scores on significant differences only")}</div>` : ""}${incompleteChoice(a)}<div class="table-scroll"><table><thead><tr><th>Configuration</th><th>Level</th><th>Model</th><th>Agreement</th><th>95% interval</th><th>Scoreable runs (population) / people (individual)</th></tr></thead><tbody>${summaryRows}</tbody></table></div></div>
     ${humanPairsCard(a)}${absoluteCard(a)}
     <div class="card"><h2>Planned comparisons</h2><p class="caption">Chosen at analysis (they are not needed for data collection). One Holm correction covers all of them; choosing them changes no other number.</p><div class="table-scroll"><table><thead><tr><th>Candidate − baseline</th><th>Domain</th><th>Difference</th><th>95% interval</th><th>Holm p</th><th></th></tr></thead><tbody>${comparisons
       .map((c, i) => {
         const r = a.contrasts.find((x) => x.candidate === c.candidate && x.baseline === c.baseline && x.domain === c.domain);
-        return `<tr><td>${esc(name(c.candidate))} − ${esc(name(c.baseline))}</td><td>${c.domain}</td><td>${r?.difference == null ? "—" : (r.difference * 100).toFixed(1) + " pp"}</td><td>${r?.ci95 ? `${pct(r.ci95.low)} – ${pct(r.ci95.high)}` : "—"}</td><td>${r?.holmP == null ? (r?.status.startsWith("Not tested") ? `<span class="small warn">${esc(r.status)}</span>` : "—") : r.holmP.toFixed(3)}</td><td>${btn(`cmp-remove:${i}`, "Remove")}</td></tr>`;
+        // A configuration this campaign lacks (dropped by a continuation, or not frozen in it): left out of the analysis, said here.
+        const absent = [c.candidate, c.baseline].filter((id) => !a.configs.some((x) => x.id === id));
+        if (absent.length)
+          return `<tr><td>${esc(name(c.candidate))} − ${esc(name(c.baseline))}</td><td>${c.domain}</td><td colspan="3"><span class="small warn">Left out: ${absent.map((id) => esc(name(id))).join(" and ")} ${absent.length === 1 ? "is" : "are"} not in this campaign${absent.some((id) => droppedHere(id)) ? " (dropped by a continuation)" : ""}.</span></td><td>${btn(`cmp-remove:${i}`, "Remove")}</td></tr>`;
+        // Difference and interval both in percentage points.
+        return `<tr><td>${esc(name(c.candidate))} − ${esc(name(c.baseline))}</td><td>${c.domain}</td><td>${r?.difference == null ? "—" : ppText(r.difference) + " pp"}</td><td>${r?.ci95 ? `${ppText(r.ci95.low)} to ${ppText(r.ci95.high)} pp` : "—"}</td><td>${r?.holmP == null ? (r?.status.startsWith("Not tested") ? `<span class="small warn">${esc(r.status)}</span>` : "—") : pText(r.holmP)}</td><td>${btn(`cmp-remove:${i}`, "Remove")}</td></tr>`;
       })
       .join("")}<tr><td><select id="cmp-a" aria-label="Candidate">${a.configs.map((c) => `<option value="${c.id}">${esc(c.label)}</option>`).join("")}</select> − <select id="cmp-b" aria-label="Baseline">${a.configs.map((c) => `<option value="${c.id}">${esc(c.label)}</option>`).join("")}</select></td><td><select id="cmp-d" aria-label="Domain"><option>subjective</option><option>objective</option></select></td><td></td><td></td><td></td><td>${btn("cmp-add", "Add")}</td></tr></tbody></table></div><div class="actions">${btn("cmp-save", "Save comparisons")}</div></div>
     ${a.exclusions.length || a.notes.length ? `<div class="card"><details data-key="notes"><summary data-key="notes">Notes and exclusions</summary><ul>${[...a.exclusions, ...a.notes].map((n) => `<li class="caption">${esc(n)}</li>`).join("")}</ul></details></div>` : ""}`
@@ -2047,7 +2075,12 @@ function renderContinue() {
               ? ` ${sim.reused} of the reused runs ${sim.reused === 1 ? "is" : "are"} simulated (invented); they test the pipeline, not prediction quality.`
               : "";
             const againLine = sim?.runAgain ? ` ${sim.runAgain} session${sim.runAgain === 1 ? " was" : "s were"} only simulated and run${sim.runAgain === 1 ? "s" : ""} again.` : "";
-            return `<div class="divider"></div>${contPreviewSources.map((n) => `<div class="notice">${esc(n)}</div>`).join("")}<p class="caption">${plural(p.sessions.new, "new session")}, ${reused} reused (only sessions with an accepted forecast are reused).${simLine}${againLine}</p><div class="table-scroll"><table><thead><tr><th>Configuration</th><th>Model</th><th>Sessions</th><th>Reused</th></tr></thead><tbody>${p.conditions
+            // What leaves the campaign, and what runs again in full, by name.
+            const dropped: { label: string; sessions: number }[] = p.dropped ?? [];
+            const rerun: { label: string }[] = p.rerun ?? [];
+            const dropLine = dropped.length ? `<p class="caption">Dropped (not in the new campaign; ${dropped.length === 1 ? "its sessions stay" : "their sessions stay"} in the campaign continued from): ${dropped.map((d) => `${esc(d.label)} (${plural(d.sessions, "session")})`).join(", ")}.</p>` : "";
+            const rerunLine = rerun.length ? `<p class="caption">Run again with fresh sessions (same setup; earlier runs not reused): ${rerun.map((d) => esc(d.label)).join(", ")}.</p>` : "";
+            return `<div class="divider"></div>${contPreviewSources.map((n) => `<div class="notice">${esc(n)}</div>`).join("")}<p class="caption">${plural(p.sessions.new, "new session")}, ${reused} reused (only sessions with an accepted forecast are reused).${simLine}${againLine}</p>${dropLine}${rerunLine}${contPreviewFewer.length ? `<div class="notice">Runs only grow in a continuation, so fewer runs were not applied: ${contPreviewFewer.map((f) => `${esc(f.label)} keeps ${f.runs}`).join(", ")}. To leave a configuration out, tick Drop.</div>` : ""}<div class="table-scroll"><table><thead><tr><th>Configuration</th><th>Model</th><th>Sessions</th><th>Reused</th></tr></thead><tbody>${p.conditions
               .map((c: any) => {
                 const s = sim?.byCondition[c.id];
                 return `<tr><td>${esc(c.label)}</td><td>${esc(modelText(c.model))}</td><td>${c.sessions}</td><td>${c.reused}${s?.reused ? `<br><span class="small warn">${s.reused} simulated</span>` : ""}${s?.runAgain ? `<br><span class="small">${s.runAgain} simulated run again</span>` : ""}</td></tr>`;
@@ -2084,10 +2117,22 @@ async function continueCampaign(preview: boolean): Promise<any> {
   try {
     return await api("workspace/continue", { id: ws!.id, campaignId: contBase ?? campaignId, changes: continuationChanges(), keepSimulated: contKeepSimulated, ...(preview ? { preview: true } : {}) });
   } catch (err) {
-    if (/^A continuation needs at least one change/.test((err as Error).message))
-      throw new Error("Nothing to continue: every session of this campaign finished and would be reused as it is. Raise the runs, tick Add model, Rerun or Drop for a configuration, or change a model on Agent configurations, then preview again.");
+    if (/^A continuation needs at least one change/.test((err as Error).message)) {
+      const fewer = fewerRuns();
+      throw new Error(
+        fewer.length
+          ? `Nothing to continue: runs only grow in a continuation (finished runs are kept), so fewer runs change nothing: ${fewer.map((f) => `${f.label} has ${f.runs}`).join(", ")}. To leave a configuration out, tick Drop.`
+          : "Nothing to continue: every session of this campaign finished and would be reused as it is. Raise the runs, tick Add model, Rerun or Drop for a configuration, or change a model on Agent configurations, then preview again.",
+      );
+    }
     throw err;
   }
+}
+/** Configurations (not dropped) whose runs were typed below what the campaign continued from has. */
+function fewerRuns(): { label: string; runs: number }[] {
+  return contConfigs(contBase ?? campaignId)
+    .filter((a) => contRows[a.id] && !contRows[a.id].drop && contRows[a.id].repetitions < a.runs)
+    .map((a) => ({ label: a.label, runs: a.runs }));
 }
 function continuationChanges() {
   const changes: Record<string, any> = {};
@@ -2180,6 +2225,17 @@ async function drawFigure() {
       : trajectoryPlot(figureData, `${domainLabel} agreement per participant${interim}`);
 }
 
+/** A saved file's name: lower case, letters, digits, "-" and "_" only. */
+const fileName = (s: string) => s.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/-{2,}/g, "-").replace(/^-|-$/g, "") || "figure";
+/**
+ * A saved figure's name: its view as the tab names it and what it shows (the measure of Agent vs
+ * human, otherwise the domain), e.g. "participants-objective", "agent-vs-human-task_time".
+ */
+function figureFileName(): string {
+  const tab = analysis ? analyzerViews(analysis).find(([v]) => v === view)?.[1] ?? view : view;
+  return fileName(`${tab}-${view === "agent-vs-human" ? figureData?.outcome?.id ?? outcomeId : domain}`);
+}
+
 // ---------- actions ----------
 async function action(name: string) {
   const [verb, arg] = name.includes(":") ? [name.slice(0, name.indexOf(":")), name.slice(name.indexOf(":") + 1)] : [name, ""];
@@ -2202,7 +2258,7 @@ async function action(name: string) {
       workspaces = await api("workspaces");
       await openWorkspace(r.id);
       page = "study";
-      toast("Study folder created. Now use Understand study with your document.");
+      toast(`${r.note ?? "Study folder created."} Now use Understand study with your document.`);
       break;
     }
     case "pick-doc": {
@@ -2425,7 +2481,11 @@ async function action(name: string) {
       // The summary asks with the latest numbers (also sessions that failed a moment ago).
       ws!.campaigns = await api<CampaignInfo[]>(`workspace/campaigns?id=${encodeURIComponent(ws!.id)}`);
       const c = campaignOf(arg)!;
-      if (!confirm(`Delete ${campaignName(c)}?\n\n${c.jobs} sessions: ${c.done} done${c.incomplete ? `, ${c.incomplete} incomplete` : ""} (${c.real} real, ${c.simulated} simulated), ${c.failed} failed${c.costUsd != null ? `, ${money(c.costUsd)} spent` : ""}${c.unknownCost?.attempts ? ` (+ ${plural(c.unknownCost.attempts, "attempt")} with unknown cost)` : ""}.\n\nThe campaign and its runs move to the study's deleted/ folder (remove that folder to free the space). A campaign that another one continues from cannot be deleted.`)) break;
+      // A campaign others continue from cannot be deleted (they reuse its runs): say so before asking.
+      const children = ws!.campaigns.filter((x) => x.id !== c.id && (x.parentId === c.id || x.parentDigest === c.digest));
+      if (children.length)
+        throw new Error(`${campaignName(c)} cannot be deleted: ${children.map((x) => campaignName(x)).join(", ")} ${children.length === 1 ? "continues" : "continue"} from it and reuse${children.length === 1 ? "s" : ""} its runs. Delete ${children.length === 1 ? "that one" : "those"} first.`);
+      if (!confirm(`Delete ${campaignName(c)}?\n\n${c.jobs} sessions: ${c.done} done${c.incomplete ? `, ${c.incomplete} incomplete` : ""} (${c.real} real, ${c.simulated} simulated), ${c.failed} failed${c.costUsd != null ? `, ${money(c.costUsd)} spent` : ""}${c.unknownCost?.attempts ? ` (+ ${plural(c.unknownCost.attempts, "attempt")} with unknown cost)` : ""}.\n\nThe campaign and its runs move to the study's deleted/ folder (remove that folder to free the space).`)) break;
       const r = await api<{ movedTo: string }>("workspace/campaign-delete", { id: ws!.id, campaignId: arg });
       await refreshWorkspace();
       if (campaignId === arg) showCampaign(ws!.campaigns.at(-1)?.id ?? null);
@@ -2708,16 +2768,16 @@ async function action(name: string) {
       break;
     }
     case "save-human-svg":
-      downloadSvg(humanSvg, `human-${humanOutcome || "measure"}`);
+      downloadSvg(humanSvg, fileName(`human-${humanFig?.outcome?.id ?? "measure"}`));
       break;
     case "save-human-png":
-      downloadPng(humanSvg, `human-${humanOutcome || "measure"}`);
+      downloadPng(humanSvg, fileName(`human-${humanFig?.outcome?.id ?? "measure"}`));
       break;
     case "save-svg":
-      downloadSvg(figureSvg, `${view}-${domain}`);
+      downloadSvg(figureSvg, figureFileName());
       break;
     case "save-png":
-      downloadPng(figureSvg, `${view}-${domain}`);
+      downloadPng(figureSvg, figureFileName());
       break;
     case "explain":
       toast("Asking the assistant…");
@@ -2743,6 +2803,7 @@ async function action(name: string) {
       contPreview = r;
       contPreviewSim = r.simulated ?? null;
       contPreviewSources = r.sourceChanges ?? [];
+      contPreviewFewer = fewerRuns();
       break;
     }
     case "cont-adopt": {
@@ -2771,9 +2832,10 @@ async function action(name: string) {
         concurrency: Number(v("set-concurrency")),
         jobTimeoutMinutes: Number(v("set-timeout")),
       };
-      settings = await api("settings", { settings: next });
+      const { notes, ...saved } = await api<Settings & { notes?: string[] }>("settings", { settings: next });
+      settings = saved;
       if (ws) runtimes = await api(`runtimes?id=${encodeURIComponent(ws.id)}`);
-      toast("Settings saved.");
+      toast(notes?.length ? `Settings saved. Note: ${notes.join(" ")}` : "Settings saved.");
       break;
     }
   }
@@ -2883,6 +2945,7 @@ function enterContinue() {
   contBase = null;
   contPreview = null;
   contPreviewSim = null;
+  contPreviewFewer = [];
   contPreviewSources = [];
 }
 function syncContinuation() {

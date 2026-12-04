@@ -246,7 +246,7 @@ export class ExperienceDesigner implements PlanningAgent {
   id = "experience-designer";
   async propose(s: Study): Promise<AgentProtocol[]> {
     if (!s.cases.length) return [];
-    return [
+    const appOnly = [
       recipe(
         s,
         "app-only",
@@ -256,6 +256,11 @@ export class ExperienceDesigner implements PlanningAgent {
         ["xr-interact"],
         true,
       ),
+    ];
+    // Without project files, "Uses the app" would be "Uses the app only" under a second name.
+    if (!s.sources.some((x) => x.kind === "project")) return appOnly;
+    return [
+      ...appOnly,
       recipe(
         s,
         "uses-app",
@@ -272,6 +277,18 @@ export class EvidenceDesigner implements PlanningAgent {
   id = "evidence-designer";
   async propose(s: Study): Promise<AgentProtocol[]> {
     if (!s.sources.some((x) => x.kind === "evidence")) return [];
+    // Without project files: the brief and the evidence, next to Text only.
+    if (!s.sources.some((x) => x.kind === "project"))
+      return [
+        recipe(
+          s,
+          "reads-evidence",
+          "Text + your evidence",
+          "Compared with Text only, one ingredient: your evidence document (published findings, a computational model).",
+          ["evidence"],
+          ["read-evidence"],
+        ),
+      ];
     return [
       recipe(
         s,
@@ -287,21 +304,43 @@ export class EvidenceDesigner implements PlanningAgent {
 export class ParticipantDesigner implements PlanningAgent {
   id = "participant-designer";
   async propose(s: Study): Promise<AgentProtocol[]> {
-    const kinds =
-      s.predictionTiming === "after-experience"
-        ? ["demographics", "objective-records", "trajectory"]
-        : ["demographics"];
+    // What is known about each person is used by forecasting that person (individual level), as in
+    // the example suites; a between-subjects study forecasts groups, so movement recordings (per
+    // person) are left out there.
+    const individual = s.design === "within-subjects";
+    const kinds = (s.predictionTiming === "after-experience" ? ["demographics", "objective-records", "trajectory"] : ["demographics"]).filter(
+      (k) => individual || k !== "trajectory",
+    );
     if (!s.sources.some((x) => kinds.includes(x.kind))) return [];
-    return [
-      recipe(
+    const project = s.sources.some((x) => x.kind === "project");
+    const level = individual && s.predictionLevel !== "individual" ? { level: "individual" as const } : {};
+    // Without the app as well (a study with no tasks to play, or no app on this machine).
+    const textPeople: AgentProtocol = {
+      ...recipe(
         s,
-        "uses-app-people",
-        "Uses the app + knows the participants",
-        "Compared with Uses the app, one ingredient: what is known about who took part (only the allowed background, never their answers).",
-        ["project", ...kinds],
-        ["read-files", "xr-interact", "read-participant-data"],
-        true,
+        "knows-participant",
+        individual ? "Text + knows the participant (individual)" : "Text + knows the participants",
+        "Compared with Text only, one ingredient: what is known about who took part (only the allowed background, never their answers).",
+        kinds,
+        ["read-participant-data"],
       ),
+      ...level,
+    };
+    if (!s.cases.length) return [textPeople];
+    return [
+      textPeople,
+      {
+        ...recipe(
+          s,
+          "uses-app-people",
+          individual ? "Uses the app + knows the participant (individual)" : "Uses the app + knows the participants",
+          `Compared with Uses the app${project ? "" : " only"}, one ingredient: what is known about who took part (only the allowed background, never their answers).`,
+          ["project", ...kinds],
+          [...(project ? ["read-files" as const] : []), "xr-interact", "read-participant-data"],
+          true,
+        ),
+        ...level,
+      },
     ];
   }
 }
