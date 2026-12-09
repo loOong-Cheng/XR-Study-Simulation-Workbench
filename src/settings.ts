@@ -3,7 +3,7 @@
 import { existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { repoRoot } from "./workspace.js";
 import { requireThat } from "./core/validation.js";
 import { readJsonFile, unquotePath } from "./files.js";
@@ -114,9 +114,41 @@ export async function readSettings(): Promise<Settings> {
   const d = defaultSettings();
   return { ...d, ...saved, runtimes: { ...d.runtimes, ...(saved.runtimes ?? {}) } };
 }
-export async function writeSettings(input: Settings): Promise<Settings> {
+/**
+ * Capability names the workbench's runtimes and the example bridges use (docs/runtime-adapters.md).
+ * A study's required capability matches a runtime's by exact name, so another name is said on saving.
+ */
+export const KNOWN_CAPABILITIES = ["screenshot", "look", "pointer-select", "pointer-xy", "actions", "phase-events", "quality-lock", "head-pose", "controller-input", "hand-poses", "stereo-capture"];
+/** A command written as a path (with a folder), not a program name looked up on PATH. */
+export const isPathCommand = (command: string) => /[\\/]/.test(command);
+/** Whether a program can be started here: a path that exists, or a name found on PATH (with PATHEXT on Windows). */
+export function commandFound(command: string): boolean {
+  if (isPathCommand(command)) return existsSync(command);
+  const exts = process.platform === "win32" ? ["", ...(process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)] : [""];
+  return (process.env.PATH ?? "")
+    .split(delimiter)
+    .filter(Boolean)
+    .some((dir) => exts.some((e) => existsSync(join(dir, command + e)) || existsSync(join(dir, command + e.toLowerCase()))));
+}
+/** Names a study cannot match because neither the workbench nor an example uses them (a typo, most often). */
+export function settingsNotes(value: Settings): string[] {
+  return Object.entries(value.runtimes ?? {}).flatMap(([id, r]) => {
+    const odd = (r?.capabilities ?? []).filter((c) => !KNOWN_CAPABILITIES.includes(c));
+    return odd.length
+      ? [`${id} capabilities: ${odd.map((c) => `"${c}"`).join(", ")} ${odd.length === 1 ? "is" : "are"} not among the names the workbench knows (${KNOWN_CAPABILITIES.join(", ")}). A study's required capability matches only the exact same name; keep ${odd.length === 1 ? "it" : "them"} only if your bridge really provides ${odd.length === 1 ? "it" : "them"} under this name.`]
+      : [];
+  });
+}
+/**
+ * Saves the settings after checking them. With `checkPrograms` (the Settings page), a Chrome path
+ * or runtime command that was changed must exist on this machine (a path) or be found on PATH (a
+ * program name): one that cannot start would otherwise show its runtime as available and fail only
+ * once sessions start. Unchanged ones stay as they were; a runtime card says when one disappeared.
+ */
+export async function writeSettings(input: Settings, options: { checkPrograms?: boolean } = {}): Promise<Settings> {
   const value = input && typeof input === "object" ? unquotedPaths(input) : input;
   requireThat(["claude-code", "codex", "api"].includes(value?.assistant?.kind), "Choose the assistant agent.");
+  requireThat(typeof value.assistant?.model === "string" && value.assistant.model.trim().length > 0, "Enter the assistant's model (Assistant for workbench buttons → Model).");
   requireThat(
     [value.forecasting?.provider, value.forecasting?.model, value.forecasting?.reasoning].every(
       (v) => typeof v === "string" && v.trim().length > 0,
@@ -125,18 +157,48 @@ export async function writeSettings(input: Settings): Promise<Settings> {
   );
   requireThat(Number.isInteger(value.concurrency) && value.concurrency >= 1 && value.concurrency <= 8, "Use 1–8 parallel sessions.");
   requireThat(Number.isFinite(value.jobTimeoutMinutes) && value.jobTimeoutMinutes >= 1, "Set a job timeout in minutes.");
-  for (const [id, r] of Object.entries(value.runtimes ?? {}))
+  for (const [id, r] of Object.entries(value.runtimes ?? {})) {
     requireThat(
       /^[a-z0-9-]+$/.test(id) &&
+        !!r &&
+        typeof r === "object" &&
         (r.command === undefined || typeof r.command === "string") &&
         (r.args === undefined || (Array.isArray(r.args) && r.args.every((x) => typeof x === "string"))) &&
         (r.instructions === undefined || typeof r.instructions === "string") &&
-        (r.capabilities === undefined || (Array.isArray(r.capabilities) && r.capabilities.every((x) => typeof x === "string"))) &&
-        (r.timeoutMinutes === undefined || (Number.isFinite(r.timeoutMinutes) && r.timeoutMinutes >= 1)) &&
-        (r.maxParallel === undefined || (Number.isInteger(r.maxParallel) && r.maxParallel >= 1)) &&
-        (r.startupSeconds === undefined || (Number.isFinite(r.startupSeconds) && r.startupSeconds >= 1)),
-      `Invalid runtime ${id}.`,
+        (r.capabilities === undefined || (Array.isArray(r.capabilities) && r.capabilities.every((x) => typeof x === "string"))),
+      `Invalid runtime ${id}: command, instructions and capabilities are text, arguments a list of text.`,
     );
+    // Each number named as the Settings page names it, with what it accepts.
+    requireThat(
+      r.maxParallel === undefined || (Number.isInteger(r.maxParallel) && r.maxParallel >= 1),
+      `${id} sessions at the same time: use a whole number of 1 or more, or leave it empty for the default.`,
+    );
+    requireThat(
+      r.timeoutMinutes === undefined || (Number.isFinite(r.timeoutMinutes) && r.timeoutMinutes >= 1),
+      `${id} time limit per session: use 1 minute or more, or leave it empty for the default.`,
+    );
+    requireThat(
+      r.startupSeconds === undefined || (Number.isFinite(r.startupSeconds) && r.startupSeconds >= 1),
+      `${id} startupSeconds: use 1 second or more, or leave it out for the default (60).`,
+    );
+  }
+  if (options.checkPrograms) {
+    const before = await readSettings();
+    const chrome = value.chromePath?.trim();
+    requireThat(
+      !chrome || chrome === before.chromePath || existsSync(chrome),
+      `Chrome path: ${chrome} does not exist on this machine. Give the full path of Chrome (chrome.exe on Windows, …/Google Chrome.app/Contents/MacOS/Google Chrome on a Mac).`,
+    );
+    for (const [id, r] of Object.entries(value.runtimes ?? {})) {
+      const command = r.command?.trim();
+      requireThat(
+        !command || command === before.runtimes?.[id]?.command || commandFound(command),
+        isPathCommand(command ?? "")
+          ? `${id} command: ${command} does not exist on this machine. Give the full path of the program, its name on PATH (such as node or python), or leave it empty.`
+          : `${id} command: no program called ${command} was found on this machine's PATH. Give its full path, or leave it empty.`,
+      );
+    }
+  }
   await mkdir(dirname(path()), { recursive: true });
   await writeFile(path(), JSON.stringify(value, null, 2) + "\n");
   return value;

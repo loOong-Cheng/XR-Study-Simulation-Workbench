@@ -15,16 +15,16 @@ import { agentLevel, agentTargets, methodGets, proposeAgents } from "./core/plan
 import { extractProposal } from "./core/proposal.js";
 import { studyWarnings } from "./core/explain.js";
 import { fairnessWarnings } from "./core/fairness.js";
-import type { AgentProtocol, Comparison, Domain, Study } from "./core/types.js";
-import { checkModelSettings, requireThat } from "./core/validation.js";
+import type { AgentProtocol, AnalysisOptions, Comparison, Domain, Study } from "./core/types.js";
+import { checkModelSettings, humanFitProblems, requireThat, validateStudy } from "./core/validation.js";
 import { understandStudy, explainResults } from "./assistant.js";
-import { briefOverview, saveBrief } from "./brief.js";
-import { closeExecutor, Executor, liveStatuses, receiptsChanged, type ExecutorEvent } from "./executor/runner.js";
+import { briefOverview, saveBrief, staleBrief } from "./brief.js";
+import { closeExecutor, Executor, liveStatuses, receiptsChanged, runningAttemptOf, type ExecutorEvent } from "./executor/runner.js";
 import { exportRunsReport, importRuns, runRecordPath } from "./executor/archive.js";
 import { LOADING, loadingInto } from "./executor/loading.js";
-import { capabilityWarnings, runtimeFor, runtimeStatus } from "./executor/runtimes.js";
+import { capabilityWarnings, runtimeFor, runtimeStatus, webxrDeviceWarning } from "./executor/runtimes.js";
 import { approvalState, approve } from "./review.js";
-import { readSettings, writeSettings, type Settings } from "./settings.js";
+import { readSettings, settingsNotes, writeSettings, type Settings } from "./settings.js";
 import {
   listCampaigns,
   listWorkspaces,
@@ -48,9 +48,9 @@ import {
   receiptsWithResults,
   workspaceDir,
 } from "./workspace.js";
-import { campaignSummaries, deleteCampaign, forgetSummaries, sameDesignKey, sessionAttempts, writeLabel } from "./history.js";
+import { campaignSummaries, deleteCampaign, forgetSummaries, recordFreezeApproval, sameDesignKey, sessionAttempts, writeLabel } from "./history.js";
 import { installStarter } from "./starters.js";
-import { evidenceOverview, knowledgeDraft, leakCheck, participantKnowledgeOverview, saveKnowledge, sourceText } from "./sources.js";
+import { evidenceOverview, knowledgeChecks, knowledgeDraft, leakCheck, participantKnowledgeOverview, saveKnowledge, sourceText, studyChecks } from "./sources.js";
 
 type Json = (value: unknown, status?: number) => void;
 /**
@@ -91,11 +91,11 @@ async function lineage(id: string, campaign: Campaign) {
   const all = await listCampaigns(id);
   return [...(campaign.lineage ?? []).map((d) => all.find((c) => c.digest === d)!).filter(Boolean), campaign];
 }
-async function analysis(id: string, campaignId: string, comparisons?: Comparison[]) {
+async function analysis(id: string, campaignId: string, comparisons?: Comparison[], options: AnalysisOptions = {}) {
   const campaign = await readCampaign(id, campaignId);
   const chain = await lineage(id, campaign);
   const receipts = await receiptsWithResults(id, chain.map((c) => c.id));
-  const key = `${id}|${campaign.digest}|${JSON.stringify(comparisons ?? null)}`;
+  const key = `${id}|${campaign.digest}|${JSON.stringify(comparisons ?? null)}|${options.excludeIncomplete ? "complete-only" : "all"}`;
   const kept = analysisCache.get(key);
   if (kept && kept.receipts === receipts.length) {
     // Most recently used last.
@@ -107,10 +107,6 @@ async function analysis(id: string, campaignId: string, comparisons?: Comparison
   requireThat(human, "This study has no human reference (human.json) yet; the analyzer needs it.");
   const bundles = await readResults(id, campaign.suite.study!, chain.map((c) => c.id));
   requireThat(bundles.length, "No results yet. Run or simulate jobs in the executor, or load a runs zip.");
-  // comparisons.json belongs to the study; a campaign may freeze only some of its configurations.
-  const present = new Set(campaign.suite.conditions.map((c) => c.id));
-  const usable = comparisons?.filter((c) => present.has(c?.candidate) && present.has(c?.baseline));
-  const skipped = (comparisons ?? []).filter((c) => !usable?.includes(c));
   // Scores computed for other comparisons of the same campaign, receipts and human data are reused.
   const memoKey = `${id}|${campaign.digest}`;
   const humanStat = statSync(join(workspaceDir(id), "human.json"));
@@ -122,11 +118,8 @@ async function analysis(id: string, campaignId: string, comparisons?: Comparison
   scoreMemos.set(memoKey, scores);
   while (scoreMemos.size > SCORES_KEPT) scoreMemos.delete(scoreMemos.keys().next().value!);
   // Receipts name why a session failed (report exclusions and audits).
-  const result = analyzeCampaign(campaign, human!, bundles, usable, receipts, scores.memo);
-  if (skipped.length)
-    result.report.notes.push(
-      `Skipped ${skipped.length} saved comparison(s) whose configurations are not in this campaign: ${skipped.map((c) => `${c.candidate} − ${c.baseline} (${c.domain})`).join("; ")}. The Holm family covers the remaining ${usable!.length}.`,
-    );
+  // comparisons.json belongs to the study: analyzeCampaign leaves out (with a note) comparisons of configurations this campaign lacks.
+  const result = analyzeCampaign(campaign, human!, bundles, comparisons, receipts, scores.memo, options);
   analysisCache.delete(key);
   analysisCache.set(key, { id, chain: chain.map((c) => c.id), receipts: receipts.length, value: result });
   while (analysisCache.size > ANALYSES_KEPT) analysisCache.delete(analysisCache.keys().next().value!);
@@ -180,6 +173,10 @@ function comparisonsOf(body: Body): Comparison[] | undefined {
     'Invalid request: each comparison needs "candidate", "baseline" and "domain" (objective or subjective).',
   );
   return list as unknown as Comparison[] | undefined;
+}
+/** Analysis choices in a request: { excludeIncomplete } leaves out incomplete sessions. */
+function analysisOptions(body: Body): AnalysisOptions {
+  return flag(body, "excludeIncomplete") ? { excludeIncomplete: true } : {};
 }
 /** How long the event stream gathers session changes before sending them in one "jobs" event. */
 export const SSE_BATCH_MS = 250;
@@ -269,11 +266,12 @@ export async function handleGet(path: string, url: URL, res: ServerResponse, jso
         comparisons: ws.comparisons,
         manifest: ws.manifest,
         hasHuman: existsSync(join(ws.dir, "human.json")),
-        approval: await approvalState(join(ws.dir, "study.json"), ws.study, (!ws.problem && ws.agents) || undefined).catch(() => ({ approved: false, current: false, approval: null })),
+        approval: await approvalState(join(ws.dir, "study.json"), ws.study, (!ws.problem && ws.agents) || undefined).catch(() => ({ approved: false, current: false, approval: null, changed: [] as string[] })),
         // Fairness of what the agents get (fairness.ts): shown on Study & variables and Freeze & campaigns.
         warnings: (() => {
           try {
-            return fairnessWarnings(ws.study, agents, ws.comparisons);
+            const device = webxrDeviceWarning(ws.study, agents);
+            return [...(device ? [device] : []), ...fairnessWarnings(ws.study, agents, ws.comparisons)];
           } catch {
             return [] as string[];
           }
@@ -296,6 +294,12 @@ export async function handleGet(path: string, url: URL, res: ServerResponse, jso
         problem: ws.problem,
         // Planning warnings (no human values read), e.g. too few people for any significant difference.
         studyWarnings: studyWarnings(ws.study),
+        // What every agent reads of the study (outcome-blind check, judging labels) and whether
+        // human.json fits it: counts and kinds only, never a value (sources.ts → studyChecks).
+        studyChecks: await studyChecks(id, ws.study).catch(() => ({ text: [] as string[], human: [] as string[] })),
+        // The same for the knowledge the saved configurations get (brief, general knowledge, participant
+        // background), for the Freeze page; Evidence & knowledge shows each source's own check.
+        knowledgeChecks: ws.agents && !ws.problem ? await knowledgeChecks(id, ws.agents).catch(() => [] as string[]) : [],
         // Per configuration: what it names that the study lacks, so the page can offer to remove it.
         problems: ws.problems,
         // Required capabilities the app or a runtime does not declare (Start refuses those configurations).
@@ -359,9 +363,11 @@ export async function handleGet(path: string, url: URL, res: ServerResponse, jso
       json({ brief: await briefOverview(id, ws.agents ?? []), general: await evidenceOverview(id, ws.agents ?? []), participants: await participantKnowledgeOverview(id, ws.agents ?? []) });
       return true;
     }
-    case "/api/executor/attempts":
-      json(await sessionAttempts(id, await readCampaign(id, campaignId), url.searchParams.get("job") ?? ""));
+    case "/api/executor/attempts": {
+      const job = url.searchParams.get("job") ?? "";
+      json(await sessionAttempts(id, await readCampaign(id, campaignId), job, runningAttemptOf(id, campaignId, job)));
       return true;
+    }
     case "/api/executor/state":
       json((await Executor.open(id, campaignId)).snapshot());
       return true;
@@ -399,20 +405,40 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
   const id = text(body, "id", { optional: true, max: 300 });
   const campaignId = (key = "campaignId") => text(body, key, { max: 200 });
   switch (path) {
-    case "/api/settings":
-      json(await writeSettings(object(body, "settings") as unknown as Settings));
+    case "/api/settings": {
+      // The Settings page: a changed Chrome path or runtime command must start on this machine.
+      const saved = await writeSettings(object(body, "settings") as unknown as Settings, { checkPrograms: true });
+      json({ ...saved, notes: settingsNotes(saved) });
       return true;
+    }
     case "/api/workspace/create":
       json(await createStudy(text(body, "name", { optional: true, max: 200 })));
       return true;
-    case "/api/workspace/save":
+    case "/api/workspace/save": {
+      const study = object(body, "study", { optional: true }) as unknown as Study | undefined;
+      // The study as saved before, to tell where the study brief went out of date (labels, removals).
+      const before = study ? await readStudyFolder(id).then((f) => f.study, () => null) : null;
       await saveWorkspace(id, {
-        study: object(body, "study", { optional: true }) as unknown as Study | undefined,
+        study,
         agents: objects(body, "agents", { optional: true, maxItems: 1000 }) as unknown as AgentProtocol[] | undefined,
         comparisons: comparisonsOf(body),
       });
-      json({ saved: true });
+      json({ saved: true, briefNotes: before && study ? await staleBrief(id, before, study).catch(() => [] as string[]) : [] });
       return true;
+    }
+    case "/api/workspace/study-check": {
+      // The Study page's checks of a study as edited, before it is saved (see studyChecks). A study
+      // that is not valid yet gets none: saving says what is wrong.
+      let study: Study;
+      try {
+        study = validateStudy(object(body, "study"));
+      } catch (e) {
+        json({ text: [], human: [], problem: (e as Error).message });
+        return true;
+      }
+      json(await studyChecks(id, study));
+      return true;
+    }
     case "/api/workspace/approve": {
       const ws = await readWorkspace(id);
       requireThat(ws.agents, "Save the agent configurations before approving.");
@@ -432,14 +458,26 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
       if (check) {
         // Warn before repeating a campaign: same configurations, models and sessions.
         const key = sameDesignKey(campaign);
-        json({ duplicates: (await campaignSummaries(id)).filter((c) => c.designKey === key).map((c) => ({ id: c.id, label: c.label, createdAt: c.createdAt })), jobs: campaign.jobs.filter((j) => j.kind === "llm").length });
+        // And before freezing a study the human data does not fit: the analyzer would refuse the
+        // campaign, and a frozen campaign keeps its study (no values, see humanFitProblems).
+        const human = await readHuman(id).catch(() => null);
+        json({
+          duplicates: (await campaignSummaries(id)).filter((c) => c.designKey === key).map((c) => ({ id: c.id, label: c.label, createdAt: c.createdAt })),
+          jobs: campaign.jobs.filter((j) => j.kind === "llm").length,
+          human: human ? humanFitProblems(ws.study, human) : [],
+        });
         return true;
       }
+      // Whether the saved study and configurations were approved as they are frozen now (recorded beside the campaign).
+      const approval = await approvalState(join(ws.dir, "study.json"), ws.study, ws.agents ?? undefined).catch(() => ({ approved: false, current: false, approval: null, changed: [] as string[] }));
       await saveCampaign(id, campaign);
       // What the sources hold now, beside the campaign: the executor refuses sessions whose source changed since.
       await saveSourceFingerprints(id, campaign);
+      await recordFreezeApproval(id, campaign.id, approval);
       if (label.trim()) await writeLabel(id, campaign.id, label);
-      json({ campaignId: campaign.id, jobs: campaign.jobs.length });
+      // The freeze goes ahead; a study device the WebXR runtime does not report is said here too.
+      const device = webxrDeviceWarning(ws.study, agents);
+      json({ campaignId: campaign.id, jobs: campaign.jobs.length, warnings: device ? [device] : [] });
       return true;
     }
     case "/api/workspace/human-figure": {
@@ -551,9 +589,12 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
         receiptsComplete: true,
       });
       const reused = next.jobs.filter((j) => j.inheritedFrom).length;
-      // Simulated runs the continuation reuses (keepSimulated), and ones it runs again.
+      // Simulated runs the continuation reuses (keepSimulated), and ones it runs again because they
+      // were only simulated: not those of a configuration that runs again anyway (Rerun, a changed
+      // source or model), and none when simulated runs are kept.
       const simulatedNow = simulatedJobIds(next, bundles);
       const templateOf = new Map(previous.jobs.map((j) => [j.templateJobId, j.id]));
+      const anyway = new Set([...(next.continuation?.rerunConditions ?? []), ...Object.keys(next.continuation?.conditionModels ?? {})]);
       const simulated = Object.fromEntries(
         next.suite.conditions.map((c) => {
           const jobs = next.jobs.filter((j) => j.conditionId === c.id);
@@ -561,7 +602,7 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
             c.id,
             {
               reused: jobs.filter((j) => simulatedNow.has(j.id)).length,
-              runAgain: jobs.filter((j) => !j.inheritedFrom && simulatedBefore.has(templateOf.get(j.templateJobId) ?? "")).length,
+              runAgain: keepSimulated || anyway.has(c.id) ? 0 : jobs.filter((j) => !j.inheritedFrom && simulatedBefore.has(templateOf.get(j.templateJobId) ?? "")).length,
             },
           ];
         }),
@@ -578,6 +619,9 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
           sourceChanges: sourceNotes,
           continuation: next.continuation ?? null,
           sessions: { total: llm.length, new: llm.filter((j) => !j.inheritedFrom).length, reused: next.jobs.filter((j) => j.inheritedFrom).length },
+          // Configurations left out (with their sessions in the campaign continued from) and run again in full.
+          dropped: (next.continuation?.dropConditions ?? []).map((cid) => ({ id: cid, label: previous.suite.conditions.find((c) => c.id === cid)?.label ?? cid, sessions: previous.jobs.filter((j) => j.conditionId === cid && j.kind === "llm").length })),
+          rerun: (next.continuation?.rerunConditions ?? []).map((cid) => ({ id: cid, label: next.suite.conditions.find((c) => c.id === cid)?.label ?? cid })),
           conditions: next.suite.conditions.map((c) => {
             const jobs = next.jobs.filter((j) => j.conditionId === c.id);
             return { id: c.id, label: c.label, model: next.conditionModels?.[c.id] ?? next.model, sessions: jobs.length, reused: jobs.filter((j) => j.inheritedFrom).length };
@@ -650,7 +694,7 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
       return true;
     }
     case "/api/workspace/analyze": {
-      const { campaign, analysis: a, receipts } = await analysis(id, campaignId(), comparisonsOf(body));
+      const { campaign, analysis: a, receipts } = await analysis(id, campaignId(), comparisonsOf(body), analysisOptions(body));
       const study = campaign.suite.study!;
       // Interim or final: only sessions with an accepted result count as finished, their own or the
       // run they reuse (a completed receipt where it ran, or its result in the lineage). A session
@@ -706,7 +750,7 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
       const domain: Domain = choice(body, "domain", ["objective", "subjective"] as const, "subjective");
       const kind = text(body, "kind", { max: 100 });
       const outcomeId = text(body, "outcomeId", { optional: true, max: 200 });
-      const { campaign, analysis: a } = await analysis(id, campaignId(), comparisonsOf(body));
+      const { campaign, analysis: a } = await analysis(id, campaignId(), comparisonsOf(body), analysisOptions(body));
       const study = campaign.suite.study!;
       const labels = Object.fromEntries(campaign.suite.conditions.map((c) => [c.id, c.label]));
       // Figures follow the summaries: unscored partial configurations and measures a configuration does not predict are left out, with a note.
@@ -743,8 +787,8 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
     }
     case "/api/workspace/compare": {
       const comparisons = comparisonsOf(body);
-      const before = await analysis(id, campaignId("before"), comparisons);
-      const after = await analysis(id, campaignId("after"), comparisons);
+      const before = await analysis(id, campaignId("before"), comparisons, analysisOptions(body));
+      const after = await analysis(id, campaignId("after"), comparisons, analysisOptions(body));
       json(compareCampaignScores(before.campaign, before.analysis.scorecard, after.campaign, after.analysis.scorecard));
       return true;
     }
@@ -760,7 +804,7 @@ export async function handlePost(path: string, body: Body, json: Json): Promise<
       return true;
     }
     case "/api/assistant/explain": {
-      const { campaign, analysis: a } = await analysis(id, campaignId(), comparisonsOf(body));
+      const { campaign, analysis: a } = await analysis(id, campaignId(), comparisonsOf(body), analysisOptions(body));
       const study = campaign.suite.study!;
       // Every configuration by name, with what it gets, its level, model and effort, so the answer uses names and invents no differences.
       const configurations = campaign.suite.conditions.flatMap((c) => {

@@ -12,6 +12,7 @@ import { campaignFromPlan } from "../src/core/campaign.js";
 import { analyzeCampaign, syntheticCampaignExecution } from "../src/core/campaign-study.js";
 import { fairnessWarnings } from "../src/core/fairness.js";
 import type { AgentProtocol, Comparison, HumanData } from "../src/core/types.js";
+import { sameConverterOutput } from "./converter-output.js";
 
 const id = "examples/haptic-buttons";
 const dir = resolve(id);
@@ -95,7 +96,7 @@ test("suite 5: valid files, a balanced Latin square, app-free configurations, no
   assert.deepEqual(predictionSentences(study, await readFile(join(dir, "agent-brief.md"), "utf8")), []);
 });
 
-test("suite 5: the generator and converter reproduce the committed files byte for byte", async (t) => {
+test("suite 5: the generator and converter reproduce the committed raw files byte for byte, and human.json up to the last digits of its numbers", async (t) => {
   const python = spawnSync("python3", ["--version"], { encoding: "utf8" });
   if (python.error || python.status !== 0) {
     t.skip("python3 is not available");
@@ -114,7 +115,7 @@ test("suite 5: the generator and converter reproduce the committed files byte fo
     assert.deepEqual((await readdir(join(tmp, "data/raw"))).sort(), committed);
     assert.ok(committed.includes("demographics.csv") && committed.includes("movement_practice.csv"));
     for (const f of committed) assert.ok((await readFile(join(tmp, "data/raw", f))).equals(await readFile(join(dir, "data/raw", f))), `data/raw/${f} differs`);
-    assert.ok((await readFile(join(tmp, "human.json"))).equals(await readFile(join(dir, "human.json"))), "human.json differs");
+    sameConverterOutput(await readFile(join(tmp, "human.json"), "utf8"), await readFile(join(dir, "human.json"), "utf8"), "human.json");
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

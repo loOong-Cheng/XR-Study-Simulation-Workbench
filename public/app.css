@@ -1025,6 +1025,7 @@ ul.gets {
 .status.done { background: #e3f1e8; color: #2c684f; } .status.running { background: #e5edf6; color: #2f5a8a; }
 .status.failed { background: #fbe9e6; color: #9b3d33; } .status.stopped { background: #fbf3dc; color: #7f6b36; }
 .status.reused { background: #eef4f0; color: #44684f; }
+.status.incomplete { background: #f3f0dc; color: #6b5f1f; }
 td.small { font-size: 11px; color: #55635a; max-width: 320px; }
 span.small { font-size: 11px; color: #55635a; }
 .job-detail { position: sticky; top: 12px; }
@@ -1063,7 +1064,11 @@ td.quote { color: #5b6d60; font-style: italic; }
 .campaign-bar .caption { flex: 2; min-width: min(240px, 100%); margin: 0; }
 .next-step { background: #eef4f0; border: 1px solid #cfe0d5; border-radius: 10px; padding: 10px 14px; margin: 0 0 14px; }
 .next-step .tag { margin-right: 6px; }
-table.attempts { margin: 8px 0; font-size: 13px; }
+/* attempts of one session: three columns that fit its card (long results and costs wrap); scrolls rather than overflowing if not */
+.attempts-wrap { overflow-x: auto; margin: 8px 0; }
+table.attempts { margin: 0; font-size: 13px; white-space: normal; }
+table.attempts th, table.attempts td { padding: 8px; vertical-align: top; }
+table.attempts td:first-child { white-space: nowrap; }
 .label-input { min-width: 180px; }
 .indent-1 { padding-left: 12px; } .indent-2 { padding-left: 24px; } .indent-3 { padding-left: 36px; } .indent-4 { padding-left: 48px; }
 tr.config-sum td { background: #f6f8f5; border-top: 2px solid #e1e7df; }

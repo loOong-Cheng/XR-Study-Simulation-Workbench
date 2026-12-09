@@ -72,18 +72,18 @@ The researcher copies this folder to a machine and asks you to set it up. Do the
 Several workbenches (checkouts, ports) may run on one machine, and every one is a `node` process. **Never stop processes by name** (`node`, `claude`, `chrome`, `python`): that ends other servers and other people's sessions.
 - **The server** writes `server.pid` beside its settings file (`private/server.pid`): `{"pid", "port", "url", "root", "startedAt"}` of the server started last in this checkout; it is removed when the server ends. Its process title is `xr-study-sim :<port> <folder>`, as `ps` shows it (cut to the length of the original command line, so the folder may be missing; the file has it). To find the server on a port: `lsof -iTCP:<port> -sTCP:LISTEN` (macOS, Linux) or `netstat -ano | findstr :<port>` (Windows).
 - **Stop the server** with Ctrl+C in its terminal, or `kill <pid>` (macOS, Linux): its running sessions are stopped and recorded as interrupted. On Windows, `taskkill /PID <pid> /T /F` ends it with the whole tree; the next start records those sessions.
-- **Sessions** are stopped in the website (**Stop**), which ends each session's whole process tree: Claude Code, its MCP servers, Chrome and engine bridges. Each attempt folder's `attempt.json` names the claude process (`pid`) and the workbench that runs it (`server.pid`, `server.instance`); the claude command line names the attempt folder (`--mcp-config <attempt>/mcp.json`), so after a crash the next start stops exactly those processes. Every process of a session also carries the environment variable `XR_STUDY_JOB=<job id>`, and the WebXR runtime's Chrome profile folder is named `xr-webxr-<job id>-…` in the temporary folder. Chrome profiles left by sessions that were ended by force are removed when the server next starts (after a day).
+- **Sessions** are stopped in the website (**Stop**), which ends each session's whole process tree: Claude Code, its MCP servers, Chrome and engine bridges. Each attempt folder's `attempt.json` names the claude process (`pid`) and the workbench that runs it (`server.pid`, `server.instance`); the claude command line names the attempt folder (`--mcp-config <attempt>/mcp.json`), so after a crash the next start stops exactly those processes. Every process of a session also carries the environment variable `XR_STUDY_JOB=<job id>`, and the WebXR runtime's Chrome profile folder in the temporary folder is named after the session: `xr-webxr-<configuration>-<participant>-r<run>-<hash of the job ID>-a<attempt>-…` (the job ID without its campaign part, cut to 32 characters). When Stop ends a session, the workbench removes that attempt's profile. Profiles left by a workbench that was killed are removed when they are a day old, at server start and every six hours.
 
 ## "Test this suite and set it up"
 
-When the researcher asks you to test an example suite (or "suite 1–7", or 3-a), follow [Testing with the example suites](docs/testing-with-example-suites.md): you prepare, the researcher runs and analyses.
+When the researcher asks you to test an example suite (or "suite 1–7", 3-a, or 5-w–7-w), follow [Testing with the example suites](docs/testing-with-example-suites.md): you prepare, the researcher runs and analyses.
 
 1. **Machine.** Do "New machine" above (`node scripts/setup.mjs --test`). Setup also installs every suite's **starter campaign** (`examples/<suite>/starter/`, frozen at 1 run per participant), so the researcher can Simulate or Start without freezing. Opening a study with no campaign installs it too, once; a deleted starter is not put back.
 2. **Runtime**, only for app configurations:
    - Suite 1 (`examples/ecolar`): C, C-Dem, D, D-Dem and the U-series need an Unreal study bridge (`UNREAL_SETUP.md`; use a lab bridge under `private/studies/<name>/runtime/` if one exists).
    - Suite 2 (`examples/selection`): "Uses the app" needs the Unity project and `runtime/bridge.py`.
    - Suites 3–4 need Chrome; check suite 4 with `node dist/cli.js app-check examples/material-cues`.
-   - Suites 5–7 need nothing.
+   - Suites 5–7 need nothing. Their WebXR versions 5-w, 6-w and 7-w (`examples/<suite>/webxr`) need Chrome; check each with `node dist/cli.js app-check examples/<suite>/webxr`.
    - Suite 3-a (`examples/graphics-quality/apple-vision-pro`) needs a Mac with Xcode and the visionOS simulator runtime: build the app (`node examples/graphics-quality/apple-vision-pro/runtime/build.mjs`), set Settings → Runtimes → visionos (`VISIONOS_SETUP.md`), and check it with `node examples/graphics-quality/apple-vision-pro/runtime/check.mjs`.
 
    If an engine part is not ready, say which configurations can run now; do not fake a runtime.
@@ -124,7 +124,7 @@ private/studies/<name>/            (or examples/<name>/ for synthetic studies)
 
 **Attempts** always start in a fresh, empty folder `jobs/<job>/a<n>/` (never one that exists); only the forecast the study MCP server accepted in that attempt counts. Each starts with a marker, `attempt.json` (start, mode, the claude process, the workbench process), and ends with a receipt, also when stopped. If the workbench is stopped (Ctrl+C) or crashes, running sessions are recorded as **interrupted**; after a crash the next start stops the processes left behind (only those whose command line names the attempt folder) and finishes an attempt whose forecast was already accepted, marked "completed after a workbench restart". **Parallel sessions** and each runtime's sessions-at-a-time are one limit for all campaigns together.
 
-Templates: `examples/graphics-quality/` (WebXR, runnable), `examples/material-cues/` (WebXR app with declared actions), `examples/ecolar/` (Unreal; mixed levels, measured inputs, movement data), `examples/selection/` (Unity app and bridge; participant background), `examples/haptic-buttons/` (background + practice-only movement), `examples/haptic-buttons-between/` (between-subjects), `examples/text-entry/` (forecasts before the study), `examples/graphics-quality/apple-vision-pro/` (Apple Vision Pro app and a visionOS simulator bridge), `examples/bridge-template/` (a study bridge skeleton). Contracts: `src/core/types.ts`, `docs/data-contract.md`.
+Templates: `examples/graphics-quality/` (WebXR, runnable), `examples/material-cues/` (WebXR app with declared actions), `examples/ecolar/` (Unreal; mixed levels, measured inputs, movement data), `examples/selection/` (Unity app and bridge; participant background), `examples/haptic-buttons/` (background + practice-only movement), `examples/haptic-buttons-between/` (between-subjects), `examples/text-entry/` (forecasts before the study), `examples/haptic-buttons/webxr/` (a WebXR app played with pointer clicks), `examples/text-entry/webxr/` (app actions that appear with a design), `examples/graphics-quality/apple-vision-pro/` (Apple Vision Pro app and a visionOS simulator bridge), `examples/bridge-template/` (a study bridge skeleton). Contracts: `src/core/types.ts`, `docs/data-contract.md`.
 
 ## Workflow for a new study
 
@@ -144,7 +144,7 @@ Setup: `npm ci && npm run build`. Commands are `node dist/cli.js <command>`.
 
    Alternatively, the researcher can press **Understand study** in the website, which uses the configured assistant.
 3. **Draft agent configurations.**
-   1. Run `agents-draft study.json agents.json`.
+   1. Run `agents-draft study.json agents.json`. It drafts the templates the study folder can run (configurations that play a WebXR app only when workspace.json declares one; participant knowledge at individual level in a within-subjects study) and says what it left out.
    2. For each configuration, set:
       - `level` (`population` or `individual`);
       - `repetitions`: individual = runs per person; population = runs in total. Leave it out to use the default: *runs per participant* chosen at freeze (default 1), and participants × that for population configurations (at most 1,000). Set fewer population runs only when the researcher wants to save usage;
@@ -170,7 +170,7 @@ Setup: `npm ci && npm run build`. Commands are `node dist/cli.js <command>`.
    - correlation;
    - population vs individual;
    - participant lines.
-9. **Continue or rerun.** Use **Continue / rerun** in the website (new models, model arms, more runs, retries) or `campaign-continue … --receipts …`. Unchanged finished runs are reused. **Rerun failed** in the executor retries failed sessions in the same campaign.
+9. **Continue or rerun.** Use **Continue / rerun** in the website (new models, model arms, more runs, retries) or `campaign-continue … --receipts …`. Unchanged finished runs are reused. **Rerun failed** in the executor retries failed sessions in the same campaign. Sessions whose forecast was accepted before every required task was finished are **incomplete** (counted apart from done); **Rerun incomplete** runs them again in a new campaign, and the analyzer can leave them out.
 
 ## Commands at a glance
 
@@ -202,6 +202,8 @@ Setup: `npm ci && npm run build`. Commands are `node dist/cli.js <command>`.
 5. **Haptic buttons.** Synthetic, no app: 18 participants, three feedback types; background (handedness, hand length, tactile sensitivity, gaming, VR experience) and practice-only movement for individual configurations; measured task data as input.
 6. **Haptic buttons, between subjects.** Synthetic, no app: 3 groups × 12; group comparisons with independent-samples tests, no rankings, population configurations only.
 7. **Mid-air text entry.** Synthetic, no app: 24 participants, four keyboards, forecasts made before the study (no measured inputs); background (typing speed, swipe use, first language, arm length); a second-model arm.
+
+   **5-w, 6-w, 7-w. The same suites with a WebXR app, inside suites 5–7** (`examples/haptic-buttons/webxr`, `examples/haptic-buttons-between/webxr`, `examples/text-entry/webxr`, studies of their own): each suite's study, synthetic data and configurations, with a runnable WebXR app and app configurations. In 5-w the agent clicks a keypad with the pointer. 6-w is the same keypad driven by declared key actions. 7-w has the four keyboards, and the swipe keyboard adds actions at run time. They need Chrome, like suites 3 and 4.
 
 Each suite's `data/generate_synthetic.py` and `convert_to_human.py` regenerate its data exactly (seeded); its README states the invented effects. Each suite's `starter/` holds its starter campaign ([testing with the example suites](docs/testing-with-example-suites.md)).
 

@@ -62,7 +62,14 @@ const message = (mid, usage, final, content) => {
 };
 (async () => {
   // What the session got: the prompt on stdin, the command line, the system prompt file, the job marker.
-  let stdin = ""; process.stdin.setEncoding("utf8"); for await (const d of process.stdin) stdin += d;
+  // With --input-format stream-json the prompt is the first user message, and stdin stays open
+  // until the turn's result (as in Claude Code); otherwise it is all of stdin.
+  let stdin = ""; process.stdin.setEncoding("utf8");
+  if (args.includes("--input-format")) {
+    let line = ""; for await (const d of process.stdin) { line += d; if (line.includes("\\n")) break; }
+    const m = JSON.parse(line.slice(0, line.indexOf("\\n")));
+    stdin = m.type === "user" ? m.message.content[0].text : "";
+  } else for await (const d of process.stdin) stdin += d;
   const sp = args.indexOf("--system-prompt-file");
   fs.writeFileSync("seen.json", JSON.stringify({ args, stdin, job: process.env.XR_STUDY_JOB || null, systemFile: sp >= 0 ? fs.readFileSync(args[sp + 1], "utf8") : null }));
   out({ type: "system", subtype: "init", session_id: "fake-session", model, claude_code_version: "fake", mcp_servers: [{ name: "study", status: "connected" }] });
@@ -600,6 +607,7 @@ test("executor: the prompt goes on stdin and the system prompt in a file; an old
       assert.ok((await readFile(join(dir, "prompt.md"), "utf8")).endsWith(`## Prompt\n${seen.stdin}\n`), "the prompt as written to prompt.md, characters intact");
       assert.ok(Math.max(...seen.args.map((x) => x.length)) < 1000, "nothing long on the command line");
       assert.ok(!seen.args.includes("--include-partial-messages") && !seen.args.includes("--system-prompt"), seen.args.join(" "));
+      assert.ok(!seen.args.includes("--input-format"), "an older Claude Code gets the prompt as plain text on stdin");
       assert.match(seen.systemFile ?? "", /^You are an AI agent forecasting the results of a completed XR user study/);
       assert.equal(seen.job, j.id, "every process of the session carries XR_STUDY_JOB");
       // Usage still counts, from each message as it ends.
@@ -728,9 +736,9 @@ test("processes: a session's whole process tree ends; the help text tells the fl
   killTree(parent, 300);
   await until(() => !alive(pid), "the server the session started to end", { limitMs: 30_000 });
 
-  const current = "  --include-partial-messages  Include partial message chunks\n  --output-format <format>\n  --bare  provide context via: --system-prompt[-file], --append-system-prompt[-file]\n";
-  assert.deepEqual(featuresFromHelp(current), { known: true, partialMessages: true, systemPromptFile: true });
-  assert.deepEqual(featuresFromHelp("  --output-format <format>\n  --system-prompt <prompt>\n"), { known: true, partialMessages: false, systemPromptFile: false });
+  const current = "  --include-partial-messages  Include partial message chunks\n  --input-format <format>\n  --output-format <format>\n  --bare  provide context via: --system-prompt[-file], --append-system-prompt[-file]\n";
+  assert.deepEqual(featuresFromHelp(current), { known: true, partialMessages: true, systemPromptFile: true, streamInput: true });
+  assert.deepEqual(featuresFromHelp("  --output-format <format>\n  --system-prompt <prompt>\n"), { known: true, partialMessages: false, systemPromptFile: false, streamInput: false });
   assert.equal(featuresFromHelp("node: bad option: --help"), null);
   assert.match(claudeProblem({ claudePath: "C:\\Users\\x\\AppData\\Roaming\\npm\\claude.CMD" }) ?? "", /\.cmd\/\.bat script/);
   assert.match(claudeProblem({ claudePath: join(tmpdir(), "no-such-folder", "claude") }) ?? "", /was not found at/);
@@ -779,5 +787,55 @@ process.stdin.on("end", () => {
   } finally {
     delete process.env.XR_STUDY_SETTINGS;
     await removeDir(bin);
+  }
+});
+
+test("issue 2: a session whose runtime reports another device than the study says so on its row", async () => {
+  const { sessionWarnings } = await import("../src/executor/runner.js");
+  const { WEBXR_DEVICE_PROFILE, webxrDeviceWarning } = await import("../src/executor/runtimes.js");
+  const dir = resolve("examples/graphics-quality");
+  const study = validateStudy(JSON.parse(await readFile(join(dir, "study.json"), "utf8")));
+  const agents = validateAgents(study, JSON.parse(await readFile(join(dir, "agents.json"), "utf8")));
+  assert.equal(webxrDeviceWarning(study, agents), null, "the suite's device is the runtime's");
+  assert.equal(webxrDeviceWarning({ ...study, runtime: { ...study.runtime, deviceProfile: "meta-quest-3" } }, agents.filter((a) => !a.tools.includes("xr-interact"))), null, "no configuration uses the app");
+  const quest = { ...study, runtime: { ...study.runtime, deviceProfile: "meta-quest-3" } };
+  assert.match(webxrDeviceWarning(quest, agents) ?? "", /every real app session of .*uses-app/);
+  const plan = freezePlan(quest, withDefaultRuns(quest, agents, 1), 1);
+  const agent = plan.agents.find((a) => a.tools.includes("xr-interact"))!;
+  const report = { type: "runtime", engine: "webxr", backend: "chrome-headless", deviceProfile: WEBXR_DEVICE_PROFILE, observation: agent.observation, capabilities: ["screenshot", ...quest.runtime.requiredCapabilities] };
+  const run = (trace: unknown[]) => ({ status: "completed", execution: { synthetic: false }, trace }) as never;
+  const warned = sessionWarnings([], "webxr", run([report]), plan, agent);
+  assert.deepEqual(warned, [`protocol deviation: runtime reported device profile '${WEBXR_DEVICE_PROFILE}', but the frozen recipe says 'meta-quest-3'`]);
+  // The same report against the suite's own study: nothing to say. A configuration without the app: nothing either.
+  const own = freezePlan(study, withDefaultRuns(study, agents, 1), 1);
+  assert.deepEqual(sessionWarnings([], "webxr", run([report]), own, own.agents.find((a) => a.id === agent.id)), []);
+  assert.deepEqual(sessionWarnings([], "none", run([]), plan, plan.agents.find((a) => !a.tools.includes("xr-interact"))), []);
+});
+
+test("issue 4: a WebXR attempt's Chrome profile names its session and is removed by name after Stop", async () => {
+  const { webxrProfilePrefix } = await import("../src/executor/runtimes.js");
+  const { removeProfiles } = await import("../src/executor/processes.js");
+  const jobId = "campaign-55ab68b0-42a4-4e66-9232-e30c2b9a1b2c--uses-app-P03-r1";
+  const p1 = webxrProfilePrefix(jobId, 1);
+  assert.match(p1, /^xr-webxr-uses-app-P03-r1-[0-9a-f]{8}-a1-$/, "the configuration, participant and run, not the campaign's UUID");
+  assert.notEqual(p1, webxrProfilePrefix(jobId, 2), "each attempt has its own");
+  assert.notEqual(p1, webxrProfilePrefix(jobId.replace("55ab", "66ab"), 1), "the hash tells campaigns apart");
+  assert.ok(webxrProfilePrefix(`campaign-x--${"c".repeat(80)}-P01-r1`, 12).length <= 60, "long configuration IDs are cut");
+  assert.match(webxrProfilePrefix("test-synthetic-haptic-buttons-webxr", "x"), /^xr-webxr-test-synthetic-/, "an ID without a campaign part keeps its start");
+  // Removal takes exactly that attempt's folders. (Named xr-webxr-test-…, which the WebXR runtime
+  // tests running at the same time leave alone as another test's.)
+  const job = `campaign-unit-${process.pid}--test-unit-r1`;
+  const mine = await mkdtemp(join(tmpdir(), webxrProfilePrefix(job, 1)));
+  const next = await mkdtemp(join(tmpdir(), webxrProfilePrefix(job, 2)));
+  try {
+    assert.ok(webxrProfilePrefix(job, 1).startsWith("xr-webxr-test-"));
+    await writeFile(join(mine, "Local State"), "{}");
+    assert.equal(await removeProfiles(webxrProfilePrefix(job, 1), 3, 10), 1);
+    assert.equal(existsSync(mine), false);
+    assert.equal(existsSync(next), true, "a rerun's profile stays");
+    assert.equal(await removeProfiles("../xr-webxr-", 1, 10), 0, "only a profile name is accepted");
+  } finally {
+    await removeDir(mine);
+    await removeDir(next);
   }
 });

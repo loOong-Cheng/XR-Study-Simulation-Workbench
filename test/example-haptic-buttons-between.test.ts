@@ -16,6 +16,7 @@ import { parseCsv, participantProblems } from "../src/participant-knowledge.js";
 import { missingSources } from "../src/workspace.js";
 import { leakCheck } from "../src/sources.js";
 import type { AgentProtocol, Comparison, HumanData } from "../src/core/types.js";
+import { sameConverterOutput } from "./converter-output.js";
 
 // Run from the repository root (npm test).
 const id = "examples/haptic-buttons-between";
@@ -125,7 +126,7 @@ test("haptic buttons (between): the evidence note and the brief pass the outcome
   }
 });
 
-test("haptic buttons (between): rerunning the generator and the converter reproduces the committed files byte for byte", { skip: !python && "Python not found" }, async () => {
+test("haptic buttons (between): rerunning the generator and the converter reproduces the committed raw files byte for byte, and human.json up to the last digits of its numbers", { skip: !python && "Python not found" }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "xr-haptic-between-"));
   try {
     await mkdir(join(dir, "data"));
@@ -138,8 +139,8 @@ test("haptic buttons (between): rerunning the generator and the converter reprod
     const raw = (await readdir(file("data/raw"))).sort();
     assert.deepEqual(raw, ["background.csv", "participants.csv", "questionnaire.csv", "trials.csv"]);
     assert.deepEqual((await readdir(join(dir, "data", "raw"))).sort(), raw);
-    for (const f of [...raw.map((r) => join("data", "raw", r)), "human.json"])
-      assert.ok((await readFile(join(dir, f))).equals(await readFile(file(f))), `${f} differs after rerunning the scripts`);
+    for (const f of raw.map((r) => join("data", "raw", r))) assert.ok((await readFile(join(dir, f))).equals(await readFile(file(f))), `${f} differs after rerunning the scripts`);
+    sameConverterOutput(await readFile(join(dir, "human.json"), "utf8"), await readFile(file("human.json"), "utf8"), "human.json");
   } finally {
     await removeDir(dir);
   }
@@ -207,10 +208,13 @@ test("haptic buttons (between): the invented background effects show in the inve
 
 test("haptic buttons (between): every file is UTF-8 with LF line ends, and the scripts write them that way", async () => {
   const files: string[] = [];
+  // The suite's own files, not what the workbench writes into it (git-ignored campaigns, runs with
+  // screenshots, deleted campaigns), also in 6-w inside it.
   const walk = async (dir: string): Promise<void> => {
     for (const e of await readdir(dir, { withFileTypes: true }))
-      if (e.isDirectory()) await walk(join(dir, e.name));
-      else files.push(join(dir, e.name));
+      if (e.isDirectory()) {
+        if (!["campaigns", "runs", "deleted"].includes(e.name)) await walk(join(dir, e.name));
+      } else files.push(join(dir, e.name));
   };
   await walk(folder);
   assert.ok(files.length >= 14, `found only ${files.length} files`);

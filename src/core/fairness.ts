@@ -69,6 +69,68 @@ export function researchQuestionWarning(study: Pick<Study, "researchQuestion">):
     : null;
 }
 
+// ---------- what every agent reads of the study ----------
+/** Words that judge a design (a result or a preference), not describe it. */
+const JUDGING = /\b(best|worst|better|worse|preferred|favou?rite|winner|winning|superior|inferior|optimal|ideal|recommended|fastest|slowest|easiest|hardest)\b/gi;
+/** The judging words of a text (lower case, each once). */
+export function judgingWords(text: string): string[] {
+  return [...new Set((String(text ?? "").match(JUDGING) ?? []).map((w) => w.toLowerCase()))];
+}
+/**
+ * The study's own texts that every agent reads word for word (the prompt's task: the title agents
+ * see, the research question, designs, phases, tasks and measures), named as the Study page names
+ * them, and the names of knowledge sources, which title what agents get of them. Results,
+ * participant IDs or judgements here reach every configuration alike (or every one that gets the source).
+ */
+export function agentVisibleTexts(study: Pick<Study, "agentTitle" | "researchQuestion" | "conditions" | "phases" | "cases" | "outcomes"> & Partial<Pick<Study, "sources">>): { where: string; text: string }[] {
+  return [
+    { where: "The title agents see", text: study.agentTitle ?? "" },
+    { where: "The research question", text: study.researchQuestion ?? "" },
+    ...study.conditions.map((c) => ({ where: `The label of design ${c.id}`, text: c.label })),
+    ...study.phases.map((p) => ({ where: `The label of phase ${p.id}`, text: p.label })),
+    ...study.cases.map((c) => ({ where: `The label of task ${c.id}`, text: c.label })),
+    ...study.outcomes.flatMap((o) => [
+      { where: `The label of measure ${o.id}`, text: o.label },
+      { where: `The unit of measure ${o.id}`, text: o.unit },
+      { where: `The description of measure ${o.id}`, text: o.description ?? "" },
+    ]),
+    // Knowledge reaches agents under its name ("Knowledge: …", "Participant background: …"); a project folder does not.
+    ...(study.sources ?? []).filter((x) => ["evidence", "demographics", "trajectory"].includes(x.kind)).map((x) => ({ where: `The name of knowledge "${x.id}"`, text: x.label })),
+  ].filter((x) => x.text.trim());
+}
+/**
+ * Warnings about the study's own texts that need no human data: a design label or the title
+ * agents see that judges a design ("the best one"), and sentences of the research question or
+ * that title that state a prediction rather than ask (a heuristic, as for knowledge texts). Words
+ * such as "best" in a measure's label or unit ("rank; 1 = best") describe the scale and are fine.
+ */
+export function studyTextWarnings(study: Pick<Study, "agentTitle" | "researchQuestion" | "conditions" | "outcomes">): string[] {
+  const out: string[] = [];
+  const judged = [
+    ...(study.agentTitle ? [{ where: "the title agents see", text: study.agentTitle }] : []),
+    ...study.conditions.map((c) => ({ where: `the label of design ${c.id} ("${c.label}")`, text: c.label })),
+  ].flatMap((x) => {
+    const words = judgingWords(x.text);
+    return words.length ? [`${x.where} says ${words.map((w) => `"${w}"`).join(", ")}`] : [];
+  });
+  const list = judged.join("; ");
+  if (judged.length) out.push(`${list[0].toUpperCase()}${list.slice(1)}. Every agent reads it word for word: name designs neutrally, as participants knew them, without a judgement or a result.`);
+  // Questions ask; a sentence that states how a measure came out, or judges a design, is a result or a prediction.
+  const statements = (text: string) => text.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter((x) => x && !x.endsWith("?"));
+  for (const [where, text] of [
+    ["The title agents see", study.agentTitle ?? ""],
+    ["The research question", study.researchQuestion],
+  ] as const) {
+    const said = statements(text);
+    const predicted = predictionSentences(study, said.join("\n"));
+    // The title's judging words are named above already.
+    const judging = where === "The research question" ? said.filter((x) => judgingWords(x).length && !predicted.includes(x)).map((x) => (x.length > 240 ? `${x.slice(0, 237)}…` : x)) : [];
+    const found = [...predicted, ...judging];
+    if (found.length) out.push(`${where} states how a measure or design turns out: ${found.map((s) => `"${s}"`).join(" ")} Every agent reads it as given: ask the question, and confirm it was written without the results.`);
+  }
+  return out;
+}
+
 // ---------- recordings that stand in for measures ----------
 const TIME_FIELD = /(duration|time|elapsed|seconds|(^|_)(s|sec|ms|min)$)/i;
 const COUNT_FIELD = /(count|(^|_)n(_|$)|num_|number|teleport|error|click|selection|attempt|tries|trial|hits?$|miss)/i;
@@ -151,12 +213,86 @@ export function modelConfoundWarnings(study: Study, agents: AgentProtocol[], com
   ];
 }
 
+// ---------- what configurations get, beside each other ----------
+/**
+ * What a configuration gets, by kind, in words: the study brief, general knowledge, participant
+ * background, movement recordings, the app (with its project files), measured data as input. A
+ * kind counts once however many files or measures it has, so "+ evidence" (two evidence files) or
+ * "+ measured task data" (three measures) is one thing; the files of each kind are named.
+ */
+function ingredients(study: Study, a: AgentProtocol): Map<string, string> {
+  const kinds: Record<string, string> = { brief: "the study brief", evidence: "general knowledge", demographics: "participant background", "objective-records": "participant records", trajectory: "movement recordings", project: "project files" };
+  const out = new Map<string, string[]>();
+  const add = (kind: string, what: string) => out.set(kind, [...(out.get(kind) ?? []), what]);
+  for (const id of a.sourceIds) {
+    const src = study.sources.find((s) => s.id === id);
+    add(kinds[src?.kind ?? ""] ?? "other sources", src?.label ?? id);
+  }
+  if (a.tools.includes("xr-interact")) add("the app", "the app");
+  for (const id of a.inputs ?? []) add("measured data as input", study.outcomes.find((o) => o.id === id)?.label ?? id);
+  return new Map([...out].map(([k, v]) => [k, [...new Set(v)].sort().join(", ")]));
+}
+/**
+ * Configurations whose setup does not say what they are compared for:
+ * - two or more that get exactly the same, predict the same way and run on the same model and
+ *   effort: one configuration under several names (a comparison of them measures only run-to-run
+ *   differences; a name such as "+ evidence" may no longer fit after a source was deleted);
+ * - compared ones (comparisons.json) at different levels, which the analyzer skips, or that differ
+ *   in more than one thing they get, so a difference cannot be put down to one;
+ * - a configuration without the study brief while the others get it.
+ * Configurations that differ only in model are model arms and are not named here.
+ */
+export function setupWarnings(study: Study, agents: AgentProtocol[], comparisons?: Comparison[] | null): string[] {
+  const out: string[] = [];
+  // The same in everything but name, rationale, runs and safety caps (tool calls, output per turn):
+  // also the instruction, the token budget and the model.
+  const same = new Map<string, AgentProtocol[]>();
+  for (const a of agents) {
+    const { id: _id, label: _label, rationale: _rationale, repetitions: _runs, maxToolCalls: _calls, maxOutputTokens: _output, ...rest } = a;
+    const key = `${setupKey(study, a)}|${JSON.stringify(Object.keys(rest).sort().map((k) => [k, (rest as Record<string, unknown>)[k]]))}`;
+    same.set(key, [...(same.get(key) ?? []), a]);
+  }
+  for (const group of same.values())
+    if (group.length > 1)
+      out.push(`${listText(group.map((a) => a.label))} get exactly the same, predict the same way and use the same model: they are one configuration under ${group.length} names, and a comparison of them measures only run-to-run differences. Remove one, or change what one of them gets (and its name, if it no longer fits).`);
+  const byId = new Map(agents.map((a) => [a.id, a]));
+  const seen = new Set<string>();
+  for (const c of comparisons ?? []) {
+    const [x, y] = [byId.get(c.candidate), byId.get(c.baseline)];
+    if (!x || !y) continue;
+    const key = [x.id, y.id].sort().join("|");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (agentLevel(study, x) !== agentLevel(study, y)) {
+      out.push(`${x.label} and ${y.label} are compared (comparisons.json), but one forecasts the cohort and the other each participant: the analyzer skips this comparison. Compare configurations of one level, or change the level back.`);
+      continue;
+    }
+    const [gx, gy] = [ingredients(study, x), ingredients(study, y)];
+    // An app configuration's project files come with the app: against one without either, that is one difference.
+    const appSide = gx.has("the app") && !gy.has("the app") ? gx : gy.has("the app") && !gx.has("the app") ? gy : null;
+    const withApp = (k: string) => k === "project files" && appSide !== null && appSide.has(k) && !(appSide === gx ? gy : gx).has(k);
+    const differ = [...new Set([...gx.keys(), ...gy.keys()])]
+      .filter((k) => gx.get(k) !== gy.get(k) && !withApp(k))
+      .map((k) => (!gy.has(k) ? `${k} (only ${x.label})` : !gx.has(k) ? `${k} (only ${y.label})` : `${k} (${gx.get(k)} vs ${gy.get(k)})`));
+    if (differ.length > 1)
+      out.push(`${x.label} and ${y.label} are compared, but they differ in ${differ.length} things they get (${listText(differ)}): a difference between them cannot be put down to one of them. Compare configurations that differ in one thing.`);
+  }
+  const brief = study.sources.find((s) => s.kind === "brief");
+  if (brief) {
+    const without = agents.filter((a) => !a.sourceIds.includes(brief.id));
+    if (without.length && without.length < agents.length)
+      out.push(`${listText(without.map((a) => a.label))} ${without.length === 1 ? "does" : "do"} not get the study brief (${brief.label}), which the other configurations get: ${without.length === 1 ? "it knows" : "they know"} the study only from the task's own lines. Give ${without.length === 1 ? "it" : "them"} the brief on Agent configurations, unless this is the comparison you mean.`);
+  }
+  return out;
+}
+
 /** Every fairness warning of a study and its configurations (study-check, the Freeze page). */
 export function fairnessWarnings(study: Study, agents: AgentProtocol[] | null | undefined, comparisons?: Comparison[] | null): string[] {
   return [
     researchQuestionWarning(study),
     ...(agents ? standInWarnings(study, agents) : []),
     ...(agents ? modelConfoundWarnings(study, agents, comparisons) : []),
+    ...(agents ? setupWarnings(study, agents, comparisons) : []),
   ].filter((x): x is string => !!x);
 }
 
@@ -164,6 +300,8 @@ export function fairnessWarnings(study: Study, agents: AgentProtocol[] | null | 
 const COMPARATIVE = /\b(more|less|fewer|higher|lower|shorter|longer|faster|slower|quicker|better|worse|greater|smaller|larger|increas\w*|decreas\w*|reduc\w*|improv\w*|outperform\w*|exceed\w*|slow|speed (?:up|s up))\b/i;
 const PREDICTS = /\b(expect\w*|predict\w*|likely|anticipat\w*|hypothes\w*|probabl\w*|will|should|tend\w* to)\b|\d+(?:\.\d+)?\s?%|\bpercent\b/i;
 const GENERIC_MEASURES = /\b(times?|durations?|seconds|errors?|accuracy|ratings?|scores?|workload|presence|preferen\w+|rank(?:s|ed|ing|ings)?|sickness)\b/i;
+/** Comparatives of speed against something name a time measure themselves ("the pulse was faster than visual feedback"). */
+const SPEED = /\b(faster|slower|quicker)\s+than\b/i;
 const escape = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /**
  * Sentences of a knowledge text that state a prediction about a measured outcome: a measure (its
@@ -179,7 +317,7 @@ export function predictionSentences(study: Pick<Study, "outcomes" | "conditions"
   for (const raw of String(text ?? "").split(/\n+|(?<=[.!?])\s+/)) {
     const s = raw.replace(/^[\s>*#|-]+/, "").trim();
     if (s.length < 12) continue;
-    const measure = GENERIC_MEASURES.test(s) || measures.some((r) => r.test(s));
+    const measure = GENERIC_MEASURES.test(s) || SPEED.test(s) || measures.some((r) => r.test(s));
     if (!measure || !COMPARATIVE.test(s)) continue;
     if (!PREDICTS.test(s) && !designs.some((r) => r.test(s))) continue;
     out.push(s.length > 240 ? `${s.slice(0, 237)}…` : s);

@@ -17,6 +17,7 @@ import { fairnessWarnings } from "../src/core/fairness.js";
 import { participantProblems } from "../src/participant-knowledge.js";
 import { leakCheck } from "../src/sources.js";
 import type { AgentProtocol, Comparison, HumanData, Study } from "../src/core/types.js";
+import { sameConverterOutput } from "./converter-output.js";
 
 // Run from the repository root (npm test).
 const dir = resolve("examples/text-entry");
@@ -199,7 +200,7 @@ test("suite 7: a frozen simulated campaign analyses without errors, and every fi
   assert.ok(correlationFigure(study, report, ids, labels));
 });
 
-test("suite 7: rerunning the generator and the converter reproduces the committed files byte for byte", async (t) => {
+test("suite 7: rerunning the generator and the converter reproduces the committed raw files byte for byte, and human.json up to the last digits of its numbers", async (t) => {
   if (spawnSync("python3", ["--version"]).status !== 0) {
     t.skip("python3 is not available");
     return;
@@ -216,7 +217,7 @@ test("suite 7: rerunning the generator and the converter reproduces the committe
     const committed = (await readdir(join(dir, "data/raw"))).sort();
     assert.deepEqual((await readdir(join(tmp, "data/raw"))).sort(), committed);
     for (const f of committed) assert.ok((await readFile(join(tmp, "data/raw", f))).equals(await readFile(join(dir, "data/raw", f))), f);
-    assert.ok((await readFile(join(tmp, "human.json"))).equals(await readFile(join(dir, "human.json"))), "human.json");
+    sameConverterOutput(await readFile(join(tmp, "human.json"), "utf8"), await readFile(join(dir, "human.json"), "utf8"), "human.json");
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

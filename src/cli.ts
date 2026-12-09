@@ -36,7 +36,7 @@ import {
   explainStudy,
 } from "./core/explain.js";
 import { approvalState } from "./review.js";
-import { capabilityWarnings, webxrActionWarnings, webxrPointerProblem } from "./executor/runtimes.js";
+import { capabilityWarnings, runtimeFor, webxrActionWarnings, webxrDeviceWarning, webxrPointerProblem } from "./executor/runtimes.js";
 import { fairnessWarnings } from "./core/fairness.js";
 import {
   extractProposal,
@@ -77,6 +77,7 @@ import {
 import { syntheticCampaignSuite } from "./core/campaign-presets.js";
 import {
   analyzeCampaign,
+  comparisonsInCampaign,
   syntheticCampaignExecution,
 } from "./core/campaign-study.js";
 import {
@@ -109,7 +110,7 @@ const usage: Record<string, string> = {
   unpack: "unpack <package.json> <new-directory>",
   "campaign-status": "campaign-status <campaign.json> [<receipts.jsonl> ...]",
   "campaign-analyze":
-    "campaign-analyze <campaign.json> <human.json> <new-directory> <results> [<earlier-results> ...] [--comparisons comparisons.json]",
+    "campaign-analyze <campaign.json> <human.json> <new-directory> <results> [<earlier-results> ...] [--comparisons comparisons.json] [--exclude-incomplete]",
   "campaign-compare":
     "campaign-compare <old-campaign.json> <old-scores.json> <new-campaign.json> <new-scores.json> <new-directory>",
   analyze: "analyze <plan.json> <human.json> <results> <new-directory> [--comparisons comparisons.json]",
@@ -214,7 +215,7 @@ const optionsOf: Record<string, { values?: string[]; lists?: string[]; switches?
   "app-check": { values: ["--design"] },
   plan: { values: ["--agents", "--repetitions"] },
   analyze: { values: ["--comparisons"] },
-  "campaign-analyze": { values: ["--comparisons"] },
+  "campaign-analyze": { values: ["--comparisons"], switches: ["--exclude-incomplete"] },
   "campaign-continue": { lists: ["--receipts"] },
 };
 const optionValue: Record<string, string> = {
@@ -423,13 +424,21 @@ async function loadResults(paths: string[], studyId: string): Promise<ResultBund
   }
   return bundles;
 }
-async function loadComparisons(path: string, study: Study, agents: AgentProtocol[]): Promise<Comparison[]> {
+/**
+ * comparisons.json, checked against these configurations. With `absent` "skip" (a campaign's
+ * analysis), a comparison naming a configuration that is not among them is not refused: the
+ * analysis leaves it out with a note, as the website does (comparisons.json belongs to the study,
+ * and a continuation may drop a configuration). Its other mistakes are refused like any other.
+ */
+async function loadComparisons(path: string, study: Study, agents: AgentProtocol[], absent: "refuse" | "skip" = "refuse"): Promise<Comparison[]> {
   const list = await readJson<Comparison[]>(path);
   requireThat(
     Array.isArray(list),
     `${path} must be a list: [{"candidate": "<configuration ID>", "baseline": "<configuration ID>", "domain": "objective" or "subjective"}].`,
   );
-  const { problems } = explainComparisons(list, study, agents);
+  const known = (c: Comparison) => [c?.candidate, c?.baseline].every((id) => agents.some((a) => a.id === id));
+  const checked = absent === "skip" ? list.filter((c) => !c || typeof c.candidate !== "string" || typeof c.baseline !== "string" || known(c)) : list;
+  const { problems } = explainComparisons(checked, study, agents);
   requireThat(!problems.length, `${path}: ${problems.join(" ")}`);
   return list;
 }
@@ -523,11 +532,26 @@ function reviewFolder(studyPath: string): { id: string; problem?: string } {
     };
   }
 }
-/** Templates with the Settings forecasting model, as the website drafts them. */
-async function draftAgents(study: Study): Promise<{ agents: AgentProtocol[]; model: CampaignModel }> {
+/**
+ * The template configurations this study folder can run, with the Settings forecasting model. Those
+ * that use the app are left out when the study has no app to play: no tasks, or (for the built-in
+ * WebXR runtime) no app declared in the folder's workspace.json. `leftOut` says what and why.
+ */
+async function draftAgents(study: Study, studyPath: string): Promise<{ agents: AgentProtocol[]; model: CampaignModel; leftOut: string[] }> {
   const { forecasting } = await readSettings();
   const model = { provider: forecasting.provider, model: forecasting.model, reasoning: forecasting.reasoning };
-  return { agents: (await proposeAgents(study)).map((a) => ({ ...a, model: { ...model } })), model };
+  const manifest = await loadManifest(dirname(resolve(studyPath))).catch(() => ({}) as WorkspaceManifest);
+  const leftOut: string[] = [];
+  // Planned contrasts name configurations of an earlier agents.json: they do not decide what is drafted (study-check names them).
+  const named = [...new Set(study.analysis.contrasts.flatMap((c) => [c.candidate, c.baseline]))];
+  const agents = (await proposeAgents({ ...study, analysis: { ...study.analysis, contrasts: [] } })).filter((a) => {
+    if (!a.tools.includes("xr-interact") || runtimeFor(study, a) !== "webxr" || manifest.app) return true;
+    leftOut.push(`${a.id} (uses the app, but workspace.json declares no WebXR app; for an app played through a study bridge, add it with the bridge's "runtime", such as unity or visionos)`);
+    return false;
+  });
+  const unnamed = named.filter((id) => !agents.some((a) => a.id === id));
+  if (unnamed.length) leftOut.push(`study.json's planned contrasts name ${unnamed.join(", ")}, which ${unnamed.length === 1 ? "is" : "are"} not in this draft: add ${unnamed.length === 1 ? "it" : "them"} or remove those contrasts before study-check`);
+  return { agents: agents.map((a) => ({ ...a, model: { ...model } })), model, leftOut };
 }
 const modelText = (m: CampaignModel) => `${m.provider} / ${m.model} (effort ${m.reasoning})`;
 const csvCell = (v: unknown) => {
@@ -588,10 +612,10 @@ async function main(): Promise<void> {
     need(args.length === 2);
     const study = validateStudy((await loadAs(args[0], "study")).value);
     requireNew(args[1]);
-    const { agents, model } = await draftAgents(study);
+    const { agents, model, leftOut } = await draftAgents(study, args[0]);
     await writeNewFile(args[1], pretty(agents));
     console.log(
-      `Drafted ${agents.length} agent configurations (${agents.map((a) => a.id).join(", ")}) in ${args[1]}, each with the Settings forecasting model ${modelText(model)}. Review level, runs, runtime, sources, targets and inputs; change a configuration's model if the researcher wants another.`,
+      `Drafted ${agents.length} agent configurations (${agents.map((a) => a.id).join(", ")}) in ${args[1]}, each with the Settings forecasting model ${modelText(model)}.${leftOut.length ? ` Left out: ${leftOut.join("; ")}.` : ""} Review level, runs, runtime, sources, targets and inputs; change a configuration's model if the researcher wants another.`,
     );
     return;
   }
@@ -642,6 +666,7 @@ async function main(): Promise<void> {
       ...(agents
         ? [
             ...webxrActionWarnings(study, agents, workspace),
+            ...[webxrDeviceWarning(study, agents)].filter((w): w is string => !!w),
             ...capabilityWarnings(study, agents, workspace, await readSettings().catch(() => undefined)),
             ...agents.map((a) => tokenBudgetWarning(study, a)).filter((w): w is string => !!w),
           ]
@@ -718,7 +743,7 @@ async function main(): Promise<void> {
     }
     const n = checks.reduce((s, c) => s + c.problems.length, 0);
     if (n) {
-      console.log(`${n} problem${n === 1 ? "" : "s"}: fix the app or workspace.json → app before the first real session.`);
+      console.log(`${n} problem${n === 1 ? "" : "s"}: fix the app, workspace.json → app or study.json → runtime before the first real session.`);
       process.exitCode = 2;
     } else console.log("Every design opened, and the runtime could read the app. Look at the screenshots; then run one real session (Run this session only).");
     return;
@@ -993,11 +1018,14 @@ async function main(): Promise<void> {
     const plan = campaignPlan(campaign);
     const bundles = await loadResults(args.slice(3), plan.study.id);
     const comparisonsFile = values.get("--comparisons");
-    const comparisons = comparisonsFile ? await loadComparisons(comparisonsFile, plan.study, plan.agents) : undefined;
+    const comparisons = comparisonsFile ? await loadComparisons(comparisonsFile, plan.study, plan.agents, "skip") : undefined;
+    const leftOut = comparisonsInCampaign(campaign, comparisons).note;
+    if (leftOut) console.warn(`Note: ${leftOut}`);
     // The executor's receipts beside each results folder (runs/<campaign>/receipts.jsonl) name why sessions failed.
     const runFolders = args.slice(3).filter(isFolder).map((p) => (isFolder(join(p, "results")) ? p : dirname(resolve(p))));
     const receipts = await loadReceipts(runFolders.filter((d) => existsSync(join(d, "receipts.jsonl"))));
-    const analysis = analyzeCampaign(campaign, human, bundles, comparisons, receipts);
+    // --exclude-incomplete leaves out sessions whose forecast was accepted before every required task was finished.
+    const analysis = analyzeCampaign(campaign, human, bundles, comparisons, receipts, undefined, switches.has("--exclude-incomplete") ? { excludeIncomplete: true } : {});
     const out = await freshDirectory(args[2]);
     await writeFiles(out, {
       "report.json": pretty(analysis.report),
@@ -1128,7 +1156,7 @@ async function main(): Promise<void> {
     let agents: AgentProtocol[];
     if (agentsFile) agents = validateAgents(study, (await loadAs<AgentProtocol[]>(agentsFile, "agents")).value);
     else {
-      const draft = await draftAgents(study);
+      const draft = await draftAgents(study, args[0]);
       agents = draft.agents;
       console.log(
         `No agents.json next to the study and no --agents: freezing the ${agents.length} template configurations (${agents.map((a) => a.id).join(", ")}) with the Settings forecasting model ${modelText(draft.model)}. To choose them, run agents-draft and review the file first.`,

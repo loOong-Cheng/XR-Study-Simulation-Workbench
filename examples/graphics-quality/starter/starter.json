@@ -1,8 +1,8 @@
 {
   "schemaVersion": "xr-starter/1",
   "label": "Starter · 1 run per participant",
-  "campaignId": "campaign-starter-02dfcce6f174",
-  "campaignDigest": "a96e6ea0a8eea744c449bac0e4675e114466019aa61ad71910b44e6694e80e21",
+  "campaignId": "campaign-starter-ccfb1f298c4b",
+  "campaignDigest": "346be8df336897b96ddd234fa8d5edbd4c9f2933bc24d61e68499c39b80332d4",
   "runsPerParticipant": 1,
   "sessions": 126,
   "configurations": [

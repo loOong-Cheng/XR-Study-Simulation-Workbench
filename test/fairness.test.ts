@@ -310,13 +310,16 @@ test("templates: app-only adds only the app to text only; each rationale names t
   const study = validateStudy(await readJson(join(gq, "study.json")));
   const t = await proposeAgents(study);
   const by = (id: string) => t.find((a) => a.id === id)!;
-  assert.deepEqual(t.map((a) => a.id), ["text-only", "reads-project", "app-only", "uses-app", "reads-evidence", "uses-app-people"]);
+  assert.deepEqual(t.map((a) => a.id), ["text-only", "reads-project", "app-only", "uses-app", "reads-evidence", "knows-participant", "uses-app-people"]);
+  // What is known about each person, without the app: next to Text only.
+  assert.deepEqual(by("knows-participant").tools, ["read-participant-data"]);
+  assert.deepEqual([...by("uses-app-people").sourceIds].sort(), [...by("knows-participant").sourceIds, "project"].sort());
   assert.deepEqual(by("app-only").sourceIds, by("text-only").sourceIds);
   assert.deepEqual(by("app-only").tools, ["xr-interact"]);
   assert.deepEqual([...by("uses-app").sourceIds].sort(), [...by("app-only").sourceIds, "project"].sort());
   assert.deepEqual(by("app-only").requiredCaseIds, by("uses-app").requiredCaseIds);
   assert.equal(by("app-only").maxTokens, by("uses-app").maxTokens);
-  for (const id of ["reads-project", "app-only", "uses-app", "reads-evidence", "uses-app-people"]) assert.match(by(id).rationale, /one ingredient/, id);
+  for (const id of ["reads-project", "app-only", "uses-app", "reads-evidence", "knows-participant", "uses-app-people"]) assert.match(by(id).rationale, /one ingredient/, id);
   assert.match(by("uses-app").rationale, /Against Text only it changes both/);
 });
 

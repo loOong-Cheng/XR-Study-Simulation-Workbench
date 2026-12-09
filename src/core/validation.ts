@@ -1,4 +1,4 @@
-import type { AgentProtocol, Comparison, Domain, HumanData, Measurement, Study } from "./types.js";
+import type { AgentProtocol, Comparison, Domain, HumanData, Measurement, Outcome, Study } from "./types.js";
 
 export function requireThat(
   condition: unknown,
@@ -435,6 +435,99 @@ export function validateStudy(value: unknown): Study {
   );
   return structuredClone(s);
 }
+/** A planned contrast (study.json → analysis.contrasts) and the configurations it names that do not exist. */
+export interface UnknownContrast {
+  id: string;
+  baseline: string;
+  candidate: string;
+  missing: string[];
+}
+/** The planned contrasts that name a configuration the agent configurations do not have. */
+export function contrastsWithoutConfigurations(s: Pick<Study, "analysis">, agents: Pick<AgentProtocol, "id">[]): UnknownContrast[] {
+  const known = new Set(agents.map((a) => a.id));
+  return s.analysis.contrasts.flatMap((c) => {
+    const missing = [c.baseline, c.candidate].filter((x) => !known.has(x));
+    return missing.length ? [{ id: c.id, baseline: c.baseline, candidate: c.candidate, missing }] : [];
+  });
+}
+/** Which planned contrasts name which missing configurations, where they are written, and the two ways out. */
+export function unknownContrastsMessage(list: UnknownContrast[]): string {
+  const one = list.length === 1;
+  const each = list.map((c) => `"${c.id}" (${c.candidate} vs ${c.baseline}) names ${c.missing.map((x) => `"${x}"`).join(" and ")}`).join("; ");
+  return `${one ? "A planned contrast" : `${list.length} planned contrasts`} of the study name${one ? "s" : ""} configurations that the agent configurations do not have: ${each}. Planned contrasts are written in study.json (analysis → contrasts) and are not shown on any page. Remove ${one ? "it" : "them"} there (or with Load study.json from a file without ${one ? "it" : "them"}), or add configurations with these IDs on Agent configurations.`;
+}
+/**
+ * Whether the human data fits the study as it stands: its participants, designs and every value
+ * against each measure's scale, range and mean (the checks of validateHumanData, all of them
+ * rather than the first). The analyzer refuses data that does not fit, and a frozen campaign
+ * keeps its study, so a range typed wrong is found here, before freezing, not after every session.
+ * The sentences name measures, designs and counts of people, never a value or which person gave
+ * it, so the results stay hidden while planning.
+ */
+export function humanFitProblems(s: Study, h: HumanData): string[] {
+  if (!h || typeof h !== "object" || h.schemaVersion !== "1.0" || !Array.isArray(h.measurements)) return ["human.json needs schemaVersion 1.0 and a list of measurements."];
+  const out: string[] = [];
+  if (h.studyId !== s.id) out.push(`human.json belongs to study "${h.studyId}", but this study's ID is "${s.id}". Is it the human data of another study?`);
+  if (h.synthetic !== s.synthetic) out.push(`human.json is marked ${h.synthetic ? "synthetic (invented)" : "real"}, but the study is marked ${s.synthetic ? "synthetic" : "real"}. Both must say the same.`);
+  const measures = new Map(s.outcomes.map((o) => [o.id, o]));
+  const designs = new Set(s.conditions.map((c) => c.id));
+  const people = new Map(s.participants.map((p) => [p.id, p]));
+  const strangers = new Set<string>();
+  const otherDesigns = new Set<string>();
+  let outsideOrder = 0,
+    duplicates = 0;
+  const seen = new Set<string>();
+  // Per measure: the kinds of values that do not fit (never the values).
+  const misfits = new Map<string, Set<string>>();
+  const misfit = (o: Outcome, what: string) => misfits.set(o.id, (misfits.get(o.id) ?? new Set()).add(what));
+  for (const r of h.measurements) {
+    const o = r && measures.get(r.outcomeId);
+    // Records of measures the study no longer has are not used (as in the analyzer).
+    if (!o) continue;
+    const person = r.participantId === undefined ? undefined : people.get(r.participantId);
+    if (!person) {
+      strangers.add(String(r.participantId));
+      continue;
+    }
+    if (!designs.has(r.conditionId)) {
+      otherDesigns.add(String(r.conditionId));
+      continue;
+    }
+    if (!person.conditionOrder.includes(r.conditionId)) outsideOrder++;
+    const key = measurementKey(r);
+    if (seen.has(key)) duplicates++;
+    seen.add(key);
+    let value = r.value;
+    if (o.components) {
+      const items = o.components.filter((id) => r.components && typeof r.components[id] === "number" && Number.isFinite(r.components[id]));
+      if (items.length < o.components.length) {
+        misfit(o, "records without every item");
+        continue;
+      }
+      value = compositeValue(o, r.components!);
+      if (r.value !== undefined && Math.abs(r.value - value) > 1e-7 * Math.max(1, Math.abs(value))) misfit(o, `values that do not match the ${compositeRule(o)} of their items`);
+    }
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      misfit(o, "records without a number");
+      continue;
+    }
+    if (o.aggregation === "geometric" && value <= 0) misfit(o, "values of 0 or below, which a geometric mean cannot use");
+    if (o.scale === "proportion" && (value < 0 || value > 1)) misfit(o, "values outside 0–1, the range of a proportion");
+    if (o.scale === "rank" && (value < 1 || value > s.conditions.length)) misfit(o, `ranks outside 1–${s.conditions.length} (the number of designs)`);
+    if (o.scale === "count" && (value < 0 || !Number.isInteger(value))) misfit(o, "values that are not whole numbers of 0 or more, as a count needs");
+    if (o.range) {
+      const slack = 1e-9 * Math.max(1, Math.abs(o.range[0]), Math.abs(o.range[1]));
+      if (value < o.range[0] - slack || value > o.range[1] + slack) misfit(o, `values outside its range ${numberText(o.range[0])}–${numberText(o.range[1])}`);
+    }
+  }
+  if (strangers.size)
+    out.push(`human.json has data of ${strangers.size} ${strangers.size === 1 ? "person" : "people"} who ${strangers.size === 1 ? "is" : "are"} not among this study's ${s.participants.length} participants. Is it the human data of another study, or were participants removed?`);
+  if (otherDesigns.size) out.push(`human.json has data in design${otherDesigns.size === 1 ? "" : "s"} ${[...otherDesigns].map((d) => `"${d}"`).join(", ")}, which this study does not have (designs: ${[...designs].join(", ")}). If a design was renamed, rename it in human.json too.`);
+  if (outsideOrder) out.push(`human.json has ${outsideOrder} record${outsideOrder === 1 ? "" : "s"} of a design that is not in that person's design order.`);
+  if (duplicates) out.push(`human.json has ${duplicates} duplicate record${duplicates === 1 ? "" : "s"} (the same person, design and measure twice).`);
+  for (const [id, kinds] of misfits) out.push(`${measures.get(id)!.label}: human.json has ${[...kinds].join("; ")}. Check the measure's scale, mean and range here, or the data.`);
+  return out;
+}
 export function validateAgents(
   s: Study,
   agents: AgentProtocol[],
@@ -572,7 +665,7 @@ export function validateAgents(
     requireThat(
       !a.tools.includes("xr-interact") ||
         a.observation === s.runtime.observation,
-      "Keep the observation mode fixed within a comparison plan. Use another frozen plan to compare mono and stereo.",
+      `${a.label} (${a.id}) sees the app as "${a.observation}", but the study's Agent observation is "${s.runtime.observation}": every app configuration of a plan sees the app the same way (compare mono and stereo in separate frozen plans). Choose the Agent observation on Study & variables, which sets every app configuration, or set "observation" of ${a.id} in agents.json to "${s.runtime.observation}".`,
     );
     requireThat(
       Number.isInteger(a.maxToolCalls) &&
@@ -622,14 +715,8 @@ export function validateAgents(
       }
     }
   }
-  requireThat(
-    s.analysis.contrasts.every(
-      (c) =>
-        agents.some((a) => a.id === c.baseline) &&
-        agents.some((a) => a.id === c.candidate),
-    ),
-    "Every contrast must refer to two declared agents.",
-  );
+  const unknownContrasts = contrastsWithoutConfigurations(s, agents);
+  requireThat(!unknownContrasts.length, unknownContrastsMessage(unknownContrasts));
   // An empty budget (null) is no limit, as when the field is left out.
   return structuredClone(agents).map((a) => {
     if ((a.maxTokens as unknown) === null) delete a.maxTokens;

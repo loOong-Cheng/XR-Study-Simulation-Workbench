@@ -5,8 +5,8 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import type { Study } from "./core/types.js";
-import { measurementValue, requireThat } from "./core/validation.js";
+import type { HumanData, Study } from "./core/types.js";
+import { humanFitProblems, measurementValue, requireThat } from "./core/validation.js";
 // The study and its sources only: knowledge stays readable while saved configurations disagree with the study.
 import { readHuman, readSourceText, readStudyFolder as readWorkspace, sourceLocation, studyWriteTarget, type WorkspaceManifest } from "./workspace.js";
 import { backgroundText, columnGaps, idColumn, measureNamedFieldProblem, outcomeNamed, parseCsv, participantProblems, participantProblemsText, PARTICIPANT_KINDS, plural, strangerNote, strangers, tableEncodingNotes, toCsv } from "./participant-knowledge.js";
@@ -14,7 +14,7 @@ import { agentFileList, ReadRefused } from "./runtimes/guard.js";
 import { decodeText, encodingNote, windowsUnusableName } from "./files.js";
 import { draftKnowledge } from "./assistant.js";
 import { extractProposal } from "./core/proposal.js";
-import { predictionSentences, standInWarnings } from "./core/fairness.js";
+import { agentVisibleTexts, predictionSentences, researchQuestionWarning, standInWarnings, studyTextWarnings } from "./core/fairness.js";
 import type { AgentProtocol } from "./core/types.js";
 import { checkNewConfigurations, validateAgents, validateStudy } from "./core/validation.js";
 
@@ -67,25 +67,176 @@ const decimals = (text: string) => new Set(text.match(/-?\d+\.\d{2,}/g) ?? []);
  * without the results; they never come from the human data.
  */
 export async function leakCheck(id: string, study: Study, text: string) {
-  const ids = study.participants.map((p) => p.id).filter((p) => new RegExp(`\\b${p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text));
-  const human = await readHuman(id);
+  return leakCheckWith(await readHuman(id), study, text);
+}
+/** The human design means, rounded to two decimals (for the outcome-blind check; never shown). */
+function humanMeans(study: Study, human: HumanData | null): Set<string> {
+  if (!human || !Array.isArray(human.measurements)) return new Set();
+  // Every value counts, also those outside a range being edited (a range typed too narrow would hide them).
+  const open = { ...study, outcomes: study.outcomes.map(({ range: _range, ...o }) => o) };
+  const groups = new Map<string, number[]>();
+  for (const m of human.measurements) {
+    try {
+      const v = measurementValue(open, m);
+      const k = `${m.outcomeId}|${m.conditionId}`;
+      groups.set(k, [...(groups.get(k) ?? []), v]);
+    } catch {
+      // malformed reference rows are reported elsewhere
+    }
+  }
+  return new Set([...groups.values()].map((v) => (v.reduce((s, x) => s + x, 0) / v.length).toFixed(2)));
+}
+const namedIds = (study: Study, text: string) => study.participants.map((p) => p.id).filter((p) => new RegExp(`\\b${p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text));
+/** leakCheck with the human data already read (null when the study has none). */
+export function leakCheckWith(human: HumanData | null, study: Study, text: string, means = humanMeans(study, human)) {
   let matches = 0;
-  if (human) {
-    const groups = new Map<string, number[]>();
+  if (human) for (const n of decimals(text)) if (means.has(Number(n).toFixed(2))) matches++;
+  return { participantIds: namedIds(study, text).length, humanMeanMatches: matches, checkedAgainstHuman: !!human, predictions: predictionSentences(study, text) };
+}
+/**
+ * The checks of the study itself that the Study page shows while it is edited, saved or not:
+ * - `text`: the outcome-blind check of what every agent reads of the study (the title agents see,
+ *   the research question, labels, units and descriptions): participant IDs and numbers equal to a
+ *   human design mean, in counts; judging design labels and stated results (fairness.ts); and the
+ *   research question's words about agents.
+ * - `human`: whether human.json fits the study (validation.ts → humanFitProblems): measures,
+ *   designs and counts only, never a value, so the results stay hidden.
+ */
+export async function studyChecks(id: string, study: Study): Promise<{ text: string[]; human: string[] }> {
+  const human = await readHuman(id).catch(() => null);
+  const means = humanMeans(study, human);
+  const text: string[] = [];
+  const rq = researchQuestionWarning(study);
+  if (rq) text.push(rq);
+  for (const { where, text: t } of agentVisibleTexts(study)) {
+    const c = leakCheckWith(human, study, t, means);
+    const parts = [c.participantIds ? `names ${c.participantIds} participant ID${c.participantIds === 1 ? "" : "s"}` : "", c.humanMeanMatches ? `has ${c.humanMeanMatches} number${c.humanMeanMatches === 1 ? "" : "s"} equal to a human design mean (to two decimals)` : ""].filter(Boolean);
+    if (parts.length) text.push(`Outcome-blind check: ${where} ${parts.join(" and ")}. ${where.startsWith("The name of knowledge") ? "Every configuration that gets it reads it word for word" : "Every agent reads it word for word"}; remove ${parts.length > 1 ? "them" : "it"}.${c.humanMeanMatches ? " Which numbers match is not shown, so you do not see the results either." : ""}`);
+  }
+  text.push(...studyTextWarnings(study));
+  return { text, human: human ? humanFitProblems(study, human) : [] };
+}
+
+/** Words that name a measured result in a column name (with a design's ID: "seconds_pulse"). */
+const RESULT_WORDS = /^(times?|seconds|secs?|ms|durations?|errors?|mistakes?|accuracy|correct|wrong|rating|ratings|score|scores|rank|ranked|ranking|preference|preferred|prefers|choice|chosen|presses|wpm|speed)$/i;
+/** Words that say a column holds a choice among designs ("ranked_first", "preferred", "favourite"). */
+const CHOICE_WORDS = /(prefer|favou?rite|choice|chosen|choose|rank|best|worst|winner)/i;
+/**
+ * Columns of a participant table (background) that hold the study's own results, as far as the
+ * table shows it: a column whose values equal each person's human values of a measure (or of an
+ * item of one) in a design, or the person's mean over designs, to two decimals for most people; a
+ * column named after a design and a result ("seconds_pulse"); a column that names a design for most
+ * people and says it is a choice ("ranked_first", "preferred_design"). Every agent that gets such a
+ * column (and every population configuration, as cohort means) reads the results as background.
+ * `fields`: only these columns (what agents get); all columns otherwise. Says which column and which
+ * measure and design it matches, never a value.
+ */
+export function resultColumns(study: Study, human: HumanData | null, csv: string, fields?: string[]): { column: string; why: string }[] {
+  const table = parseCsv(csv);
+  const idCol = idColumn(table.head);
+  if (idCol < 0) return [];
+  const people = new Set(study.participants.map((p) => p.id));
+  const rows = new Map(table.rows.filter((r) => people.has(r[idCol]?.trim())).map((r) => [r[idCol].trim(), r]));
+  const columns = table.head.map((name, i) => ({ name, i })).filter((c) => c.i !== idCol && (!fields || fields.includes(c.name)));
+  // Each person's human values: per measure (and item) and design, and their mean over designs.
+  const values = new Map<string, Map<string, number>>();
+  const put = (key: string, person: string, v: number) => {
+    if (!Number.isFinite(v)) return;
+    if (!values.has(key)) values.set(key, new Map());
+    values.get(key)!.set(person, v);
+  };
+  if (human && Array.isArray(human.measurements)) {
+    const open = { ...study, outcomes: study.outcomes.map(({ range: _range, ...o }) => o) };
+    const sums = new Map<string, Map<string, number[]>>();
+    const add = (key: string, person: string, v: number) => {
+      if (!sums.has(key)) sums.set(key, new Map());
+      sums.get(key)!.set(person, [...(sums.get(key)!.get(person) ?? []), v]);
+    };
     for (const m of human.measurements) {
+      if (!m?.participantId || !rows.has(m.participantId)) continue;
+      const o = study.outcomes.find((x) => x.id === m.outcomeId);
+      if (!o) continue;
       try {
-        const v = measurementValue(study, m);
-        const k = `${m.outcomeId}|${m.conditionId}`;
-        groups.set(k, [...(groups.get(k) ?? []), v]);
+        const v = measurementValue(open, m);
+        put(`${o.label}|in design ${m.conditionId}`, m.participantId, v);
+        add(`${o.label}|averaged over the designs`, m.participantId, v);
       } catch {
-        // malformed reference rows are reported elsewhere
+        // malformed records are reported by the human-data check
+      }
+      for (const [item, v] of Object.entries(m.components ?? {})) {
+        put(`${o.label} item ${item}|in design ${m.conditionId}`, m.participantId, v);
+        add(`${o.label} item ${item}|averaged over the designs`, m.participantId, v);
       }
     }
-    const means = new Set([...groups.values()].map((v) => (v.reduce((s, x) => s + x, 0) / v.length).toFixed(2)));
-    for (const n of decimals(text)) if (means.has(Number(n).toFixed(2))) matches++;
+    for (const [key, byPerson] of sums) for (const [person, vs] of byPerson) put(key, person, vs.reduce((a, b) => a + b, 0) / vs.length);
   }
-  return { participantIds: ids.length, humanMeanMatches: matches, checkedAgainstHuman: !!human, predictions: predictionSentences(study, text) };
+  const designIds = study.conditions.map((c) => c.id.toLowerCase());
+  const designNames = new Set(study.conditions.flatMap((c) => [c.id.toLowerCase(), c.label.toLowerCase()]));
+  const out: { column: string; why: string }[] = [];
+  for (const c of columns) {
+    const cells = [...rows].map(([person, r]) => [person, (r[c.i] ?? "").trim()] as const).filter(([, v]) => v !== "");
+    const why: string[] = [];
+    // Values: equal to two decimals for most people (at least 3), and not one value for everyone.
+    const numbers = cells.map(([person, v]) => [person, Number(v)] as const).filter(([, v]) => Number.isFinite(v));
+    if (numbers.length >= 3 && numbers.length >= 0.8 * cells.length && new Set(numbers.map(([, v]) => v)).size > 1)
+      for (const [key, byPerson] of values) {
+        const pairs = numbers.filter(([person]) => byPerson.has(person));
+        if (pairs.length < 3) continue;
+        const same = pairs.filter(([person, v]) => Math.abs(v - byPerson.get(person)!) < 0.005 + 1e-9).length;
+        if (same >= 3 && same >= 0.6 * pairs.length) {
+          const [measure, where] = key.split("|");
+          why.push(`its values equal the human ${measure} ${where} for ${same} of ${pairs.length} people`);
+          break;
+        }
+      }
+    // Name: a design's ID and a word for a result ("seconds_pulse", "pulse_errors").
+    const words = c.name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    const design = designIds.find((d) => d.length >= 3 && words.includes(d));
+    const result = words.find((w) => RESULT_WORDS.test(w));
+    if (design && result) why.push(`its name joins a design (${design}) and a result ("${result}")`);
+    // A choice of design per person.
+    const named = cells.filter(([, v]) => designNames.has(v.toLowerCase())).length;
+    if (CHOICE_WORDS.test(c.name) && cells.length >= 3 && named >= 0.6 * cells.length) why.push(`it names a design for ${named} of ${cells.length} people: which design a person chose, preferred or ranked is a result`);
+    if (why.length) out.push({ column: c.name, why: why.join("; ") });
+  }
+  return out;
 }
+/**
+ * The outcome-blind checks of the knowledge the configurations get, in words, for the Freeze page:
+ * the study brief and general knowledge (participant IDs and numbers equal to a human design mean,
+ * as counts; sentences that state predictions, as a count) and participant background (columns that
+ * look like the study's results). Sources no configuration gets are left out.
+ */
+export async function knowledgeChecks(id: string, agents: AgentProtocol[]): Promise<string[]> {
+  const ws = await readWorkspace(id);
+  const human = await readHuman(id).catch(() => null);
+  const used = new Set(agents.flatMap((a) => a.sourceIds));
+  const out: string[] = [];
+  for (const src of ws.study.sources.filter((s) => used.has(s.id))) {
+    const rel = ws.manifest.sources?.[src.id];
+    if (typeof rel !== "string") continue;
+    const where = sourceLocation(ws.dir, src.kind, rel);
+    if (!where.path || !existsSync(where.path) || (await stat(where.path)).isDirectory()) continue;
+    if (src.kind === "brief" || src.kind === "evidence") {
+      const { file } = await previewFile(ws.dir, where.path, rel);
+      if (!file) continue;
+      const c = leakCheckWith(human, ws.study, file.text);
+      const parts = [
+        c.participantIds ? `names ${c.participantIds} participant ID${c.participantIds === 1 ? "" : "s"}` : "",
+        c.humanMeanMatches ? `has ${c.humanMeanMatches} number${c.humanMeanMatches === 1 ? "" : "s"} equal to a human design mean` : "",
+        c.predictions.length ? `states ${c.predictions.length} prediction${c.predictions.length === 1 ? "" : "s"} about measured outcomes (confirm it was written without the results)` : "",
+      ].filter(Boolean);
+      if (parts.length) out.push(`${src.kind === "brief" ? "The study brief" : `Knowledge "${src.label}"`} ${parts.join("; ")}. See Evidence & knowledge.`);
+    } else if (src.kind === "demographics") {
+      const text = decodeText(await readFile(where.path)).text;
+      out.push(...safely(() => resultColumnsText(src.label, resultColumns(ws.study, human, text, src.fields ?? [])), [] as string[]));
+    }
+  }
+  return out;
+}
+/** resultColumns in words, one sentence per column (for notices). */
+export const resultColumnsText = (label: string, found: { column: string; why: string }[]) =>
+  found.map((f) => `${label}: "${f.column}" looks like the study's results (${f.why}). Results are never participant knowledge: leave the column out (Fields), or check the file.`);
 
 /** Evidence sources of a study with preview, origin, hash, who gets them, and the outcome-blind check. */
 export async function evidenceOverview(id: string, agents: { id: string; label: string; sourceIds: string[] }[]) {
@@ -132,6 +283,7 @@ async function saveManifest(dir: string, manifest: WorkspaceManifest) {
  */
 export async function participantKnowledgeOverview(id: string, agents: AgentProtocol[]) {
   const ws = await readWorkspace(id);
+  const human = await readHuman(id).catch(() => null);
   const out = [];
   for (const src of ws.study.sources.filter((s) => (PARTICIPANT_KINDS as readonly string[]).includes(s.kind))) {
     const rel = ws.manifest.sources?.[src.id] ?? null;
@@ -162,7 +314,11 @@ export async function participantKnowledgeOverview(id: string, agents: AgentProt
       // Rows of people outside the study are never delivered or counted; say which.
       notes: [exists ? tableEncodingNotes(path!) : "", isFile ? strangerNote(strangers(ws.study, text)) : ""].filter(Boolean).join(" "),
       configs: agents.filter((a) => a.sourceIds.includes(src.id)).map((a) => a.id),
-      warnings: safely(() => standInWarnings(ws.study, agents, src.id), [] as string[]),
+      warnings: [
+        ...safely(() => standInWarnings(ws.study, agents, src.id), [] as string[]),
+        // Background columns that hold the study's results (the fields agents get).
+        ...(src.kind === "demographics" && isFile ? safely(() => resultColumnsText(src.label, resultColumns(ws.study, human, text, src.fields ?? [])), [] as string[]) : []),
+      ],
     });
   }
   return out;
@@ -255,6 +411,7 @@ export async function knowledgeDraft(id: string, name: string, data: Buffer) {
     );
     if (matched > 0) {
       const sourceId = freshId(ws, base);
+      const kept = withoutOutcomeColumns(ws.study, csv).trim() + "\n";
       return {
         kind: "participant" as const,
         via: "table" as const,
@@ -262,10 +419,11 @@ export async function knowledgeDraft(id: string, name: string, data: Buffer) {
         label: base,
         description: `${basename(name)}: information about each participant.`,
         path: `data/${sourceId}.csv`,
-        text: withoutOutcomeColumns(ws.study, csv).trim() + "\n",
+        text: kept,
         ...participantColumns(ws.study, csv, readAs),
         problems: participantProblemsText(ws.study, "demographics", csv, []),
         check: null,
+        results: resultColumns(ws.study, await readHuman(id).catch(() => null), kept),
       };
     }
   }
@@ -291,6 +449,7 @@ export async function knowledgeDraft(id: string, name: string, data: Buffer) {
       ...participantColumns(ws.study, draft.csv, draft.notes),
       problems: participantProblemsText(ws.study, "demographics", draft.csv, []),
       check: null,
+      results: resultColumns(ws.study, await readHuman(id).catch(() => null), withoutOutcomeColumns(ws.study, draft.csv)),
     };
   return {
     kind: "general" as const,
